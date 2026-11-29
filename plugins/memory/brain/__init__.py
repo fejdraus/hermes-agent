@@ -1087,19 +1087,15 @@ class BrainMemoryProvider(MemoryProvider):
     def _llm_payload(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         """Тело запроса к модели извлечения.
 
-        MiniMax по умолчанию рассуждает вслух и норовит поставить закрывающий
-        тег посреди JSON. Разбор от этого защищён, но дешевле не создавать
-        проблему: на этом провайдере рассуждения выключаются, у остальных
-        параметр не отправляется, чтобы не получить отказ на незнакомое поле.
+        Рассуждения модели не выключаются: MiniMax-M3.1-Flash отвечает на
+        ``thinking: disabled`` отказом 400, а отдаёт их отдельным полем. Модель,
+        которая пишет рассуждения прямо в ответ (M3), разбор JSON выдерживает.
         """
-        payload: Dict[str, Any] = {
+        return {
             "model": self._extract_model,
             "messages": messages,
             "temperature": 0,
         }
-        if "minimax" in (self._llm_base_url or "").lower():
-            payload["thinking"] = {"type": "disabled"}
-        return payload
 
     def _extract_ledger(self, period: str) -> Dict[str, Any]:
         import httpx

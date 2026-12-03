@@ -216,7 +216,7 @@ class GatewayInboundTranscriptionMixin:
             return text
         adapter = self._delivery_adapter_for(event.source)
         auto_tts = getattr(adapter, "_should_auto_tts_for_chat", None)
-        if auto_tts is None or not auto_tts(event.source.chat_id):
+        if auto_tts is None or auto_tts(event.source.chat_id) is not True:
             return text
         from tools.tts_minimax_expression import spoken_reply_note
         return f"{text}\n\n{spoken_reply_note() or _SPOKEN_REPLY_NOTE}"

@@ -477,7 +477,7 @@ def _try_inline_shell(script_path: str) -> tuple[Optional[bool], str]:
     _ensure_cron_dir(scripts_dir)
     script_timeout = _get_script_timeout()
     try:
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         popen_kwargs: dict[str, Any] = (
             {"creationflags": windows_hide_flags()} if sys.platform == "win32" else {})
         result = subprocess.run(
@@ -508,7 +508,7 @@ def _run_job_script(
     instead of the scripts-dir parent. See #69396. interpreter: the job's optional Python for
     ``.py`` scripts (#8714).
     """
-    from tools.hosted_tool_policy import host_feature_refusal
+    from tools.context import host_feature_refusal
     if refusal := host_feature_refusal("cron_scripts", "A cron script"):
         return False, refusal
 
@@ -524,7 +524,7 @@ def _run_job_script(
         argv, env_overlay, err = _script_argv(path, interpreter)
         if argv is None:
             return False, err
-        from tools.environments.local import build_subprocess_env
+        from terminal_backends.local import build_subprocess_env
         # Lossy decode only: keep the platform-default (locale) encoding — gating ``encoding=``
         # to win32 was deliberate (#66566: unconditional UTF-8 leaked into POSIX) — but
         # ``errors=`` must not stay 'strict': one stray non-UTF-8 byte in the script's stdout

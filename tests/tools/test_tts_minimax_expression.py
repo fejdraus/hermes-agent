@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from tools import tts_ru_stress, tts_tool
-from tools.tts_tool_providers import _generate_minimax_tts
+from speech.synthesis.providers import _generate_minimax_tts
 
 
 def _config(model, emotion="neutral"):
@@ -62,7 +62,7 @@ def test_minimax_picks_the_emotion_itself_when_none_is_set(monkeypatch, configur
         sent.append(payload)
         raise _Sent
 
-    with patch("tools.tts_tool_providers._post_json", side_effect=_capture), pytest.raises(_Sent):
+    with patch("speech.synthesis.providers._post_json", side_effect=_capture), pytest.raises(_Sent):
         _generate_minimax_tts("Ну вот, опять дождь.", "out.mp3", _config("speech-2.8-hd", configured))
     assert sent[0]["voice_setting"].get("emotion") == expected
 

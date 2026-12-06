@@ -1087,14 +1087,16 @@ class BrainMemoryProvider(MemoryProvider):
     def _llm_payload(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         """Тело запроса к модели извлечения.
 
-        Рассуждения модели не выключаются: MiniMax-M3.1-Flash отвечает на
-        ``thinking: disabled`` отказом 400, а отдаёт их отдельным полем. Модель,
-        которая пишет рассуждения прямо в ответ (M3), разбор JSON выдерживает.
+        Рассуждения не выключаются, а ограничиваются: MiniMax-M3.1-Flash отвечает
+        на ``thinking: disabled`` отказом 400, а без ограничения на буфере в 88
+        разговоров рассуждает 26 тыс. токенов и 270 с — дольше таймаута, и буфер
+        не разбирается никогда. ``reasoning_effort: low`` даёт тот же JSON за 15 с.
         """
         return {
             "model": self._extract_model,
             "messages": messages,
             "temperature": 0,
+            "reasoning_effort": "low",
         }
 
     def _extract_ledger(self, period: str) -> Dict[str, Any]:
@@ -1355,8 +1357,9 @@ class BrainMemoryProvider(MemoryProvider):
             self._store_triple(t)
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+        """Разобрать буфер в фоне: сжатие контекста зовёт это посреди ответа и ждать не должно."""
         try:
-            self.breathe()
+            self._breathe_async()
         except Exception as e:
             logger.debug("brain on_session_end breathe skipped: %s", e)
 

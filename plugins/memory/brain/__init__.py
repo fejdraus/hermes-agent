@@ -341,7 +341,7 @@ _DEFAULT_DB = "paul_brain"
 _DEFAULT_EXTRACT_MODEL = "minimax/MiniMax-M3"
 _RECALL_TIMEOUT = 20.0
 _STORE_TIMEOUT = 30.0
-_EXTRACT_TIMEOUT = 60.0
+_EXTRACT_TIMEOUT = 300.0
 _PREFETCH_WAIT = 6.0
 _LEDGER_TTL = 600.0
 _PANTRY_TTL = 300.0
@@ -1087,16 +1087,16 @@ class BrainMemoryProvider(MemoryProvider):
     def _llm_payload(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         """Тело запроса к модели извлечения.
 
-        Рассуждения не выключаются, а ограничиваются: MiniMax-M3.1-Flash отвечает
-        на ``thinking: disabled`` отказом 400, а без ограничения на буфере в 88
-        разговоров рассуждает 26 тыс. токенов и 270 с — дольше таймаута, и буфер
-        не разбирается никогда. ``reasoning_effort: low`` даёт тот же JSON за 15 с.
+        Рассуждения на максимуме: MiniMax-M3.1-Flash отвечает на ``thinking:
+        disabled`` отказом 400, а качество разбора важнее скорости — все вызовы
+        идут из «дыхания» в фоне. На буфере в 89 разговоров ``max`` отвечает за
+        ~3 мин, поэтому ``_EXTRACT_TIMEOUT`` с запасом выше этого.
         """
         return {
             "model": self._extract_model,
             "messages": messages,
             "temperature": 0,
-            "reasoning_effort": "low",
+            "reasoning_effort": "max",
         }
 
     def _extract_ledger(self, period: str) -> Dict[str, Any]:

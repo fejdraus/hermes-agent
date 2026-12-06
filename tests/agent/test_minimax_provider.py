@@ -55,6 +55,22 @@ class TestMinimaxThinkingSupport:
         # MiniMax should NOT get adaptive thinking or output_config
         assert "output_config" not in kwargs
 
+    def test_minimax_m4_and_m31_flash_get_effort_not_budget(self):
+        """M4 and M3.1-Flash ignore budget_tokens and refuse any thinking type but adaptive; their depth
+        is output_config.effort, so the requested effort has to reach the wire as is."""
+        from agent.anthropic_adapter import build_anthropic_kwargs
+        for model in ("MiniMax-M4", "MiniMax-M3.1-Flash"):
+            kwargs = build_anthropic_kwargs(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                tools=None,
+                max_tokens=4096,
+                reasoning_config={"enabled": True, "effort": "max"},
+            )
+            assert kwargs["thinking"]["type"] == "adaptive", model
+            assert "budget_tokens" not in kwargs["thinking"], model
+            assert kwargs["output_config"] == {"effort": "max"}, model
+
 
 
 

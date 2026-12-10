@@ -47,13 +47,15 @@ async def test_approve_without_session_state_creates_no_row():
 async def test_agents_elapsed_comes_from_turn_started_ts():
     runner, _adapter = make_restart_runner()
     running = MagicMock(session_id="sid-1", model="m")
-    runner._running_agents = {"agent:main:x:dm:1": running, "agent:main:x:dm:2": _AGENT_PENDING_SENTINEL}
+    runner._running_agents = {"agent:main:x:dm:1": running, "agent:main:x:dm:2": _AGENT_PENDING_SENTINEL,
+                              "agent:bibi:x:dm:3": running}
     runner._session_state("agent:main:x:dm:1").turn.started_ts = time.time() - 3725
 
     lines = (await runner._handle_agents_command(_event("/agents"))).splitlines()
 
     assert any("agent:main:x:dm:1" in line and "1h 2m" in line for line in lines)
     assert any("agent:main:x:dm:2" in line and " 0s" in line for line in lines)
+    assert not any("agent:bibi" in line for line in lines)
 
 
 @pytest.mark.asyncio

@@ -544,8 +544,11 @@ class GatewayStatusCommandsMixin:
         from terminal_backends.process_registry import format_uptime_short, process_registry
         now = time.time()
         current_session_key = self._session_key_for_source(event.source)
+        own = ":".join(current_session_key.split(":")[:2]) + ":"
         agent_rows: list[dict] = []
         for session_key, agent in (getattr(self, "_running_agents", {}) or {}).items():
+            if not session_key.startswith(own):
+                continue
             pending = agent is _AGENT_PENDING_SENTINEL
             _started_state = self._peek_session_state(session_key)
             agent_rows.append({
@@ -557,7 +560,8 @@ class GatewayStatusCommandsMixin:
             })
         agent_rows.sort(key=lambda row: row["elapsed"], reverse=True)
         procs = _quiet_sync(process_registry.list_sessions, [])
-        running_processes = [p for p in procs if p.get("status") == "running"]
+        running_processes = [p for p in procs if p.get("status") == "running"
+                             and (getattr(process_registry.get(p.get("session_id", "")), "session_key", "") or "").startswith(own)]
         background_tasks = [task for task in (getattr(self, "_background_tasks", set()) or set())
                             if hasattr(task, "done") and not task.done()]
 
@@ -566,7 +570,8 @@ class GatewayStatusCommandsMixin:
         # tool, seconds since last activity.
         from agent.subagents.background import list_async_delegations
         delegations = [d for d in _quiet_sync(list_async_delegations, [])
-                       if d.get("status") in ("running", "stalling", "finalizing")]
+                       if d.get("status") in ("running", "stalling", "finalizing")
+                       and str(d.get("session_key") or "").startswith(own)]
 
         def _agent_row(idx_row):
             idx, row = idx_row

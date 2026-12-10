@@ -99,12 +99,44 @@ def _ask(args: dict, task_id: str | None) -> str:
             "will continue when they write that they are done.")
 
 
-def _handler(args: dict, **kw) -> str:
-    try:
-        return json.dumps({"result": _ask(args or {}, kw.get("task_id"))}, ensure_ascii=False)
-    except Exception as exc:
-        logger.exception("screen_link: screen_ask_owner failed")
-        return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+_tries: dict[tuple[str, str], list[float]] = {}
+TRY_WINDOW_S = 1800
+
+
+def _captcha_settings() -> tuple[bool, int]:
+    from hermes_cli.config import load_config_readonly
+    cfg = (load_config_readonly().get("plugins") or {}).get("screen_link") or {}
+    return bool(cfg.get("captcha_self_solve")), max(1, min(int(cfg.get("captcha_max_attempts") or 3), 5))
+
+
+def _captcha_try(args: dict) -> str:
+    from urllib.parse import urlparse
+    from hermes_constants import hermes_home_key
+    enabled, limit = _captcha_settings()
+    if not enabled:
+        return "Solving CAPTCHAs yourself is off for this bot. Call screen_ask_owner now."
+    host = urlparse(str(args.get("url") or "")).hostname or "?"
+    now = time.time()
+    key = (hermes_home_key(), host)
+    recent = [t for t in _tries.get(key, []) if now - t < TRY_WINDOW_S]
+    if len(recent) >= limit:
+        _tries[key] = recent
+        return f"Attempt limit reached ({limit} on {host} in 30 minutes). Do not try again: call screen_ask_owner now."
+    recent.append(now)
+    _tries[key] = recent
+    return (f"Go: attempt {len(recent)} of {limit} on {host}. Try once (tick the checkbox, read the text, or pick the "
+            "tiles from a screenshot), then check the page. If it is still there, call captcha_try again before the "
+            "next attempt.")
+
+
+def _wrap(fn, name: str):
+    def handler(args: dict, **kw) -> str:
+        try:
+            return json.dumps({"result": fn(args or {}, kw)}, ensure_ascii=False)
+        except Exception as exc:
+            logger.exception("screen_link: %s failed", name)
+            return json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+    return handler
 
 
 SCHEMA = {
@@ -123,6 +155,25 @@ SCHEMA = {
 }
 
 
+TRY_SCHEMA = {
+    "name": "captcha_try",
+    "description": (
+        "Call before EVERY attempt to solve a CAPTCHA or 'are you human' check yourself. It says whether this bot "
+        "may solve CAPTCHAs on its own and counts attempts per site; follow its answer. Not for logins or payments: "
+        "those always go to screen_ask_owner."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"url": {"type": "string", "description": "URL of the page with the CAPTCHA."}},
+        "required": ["url"],
+    },
+}
+
+
 def register(ctx) -> None:
-    ctx.register_tool(name=SCHEMA["name"], toolset="screen_link", schema=SCHEMA, handler=_handler, emoji="🧩",
+    ctx.register_tool(name=SCHEMA["name"], toolset="screen_link", schema=SCHEMA,
+                      handler=_wrap(lambda a, kw: _ask(a, kw.get("task_id")), "screen_ask_owner"), emoji="🧩",
+                      default_platforms=("telegram",))
+    ctx.register_tool(name=TRY_SCHEMA["name"], toolset="screen_link", schema=TRY_SCHEMA,
+                      handler=_wrap(lambda a, kw: _captcha_try(a), "captcha_try"), emoji="🧩",
                       default_platforms=("telegram",))

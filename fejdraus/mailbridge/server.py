@@ -486,7 +486,8 @@ def op_accounts(_req) -> list[dict]:
         out.append({
             "id": acc["id"], "email": acc["email"], "sign_in": acc["auth"], "connected": _connected(acc),
             "new_mail_notice": _notify(acc["id"]),
-            "calendars": [{"name": c["name"], "writable": c.get("writable", True)} for c in acc.get("calendars", [])],
+            "calendars": [{k: c[k] for k in ("name", "mode", "lead_min", "edit", "read_only")} for c in _calendars(acc)],
+            "hidden_calendars": len(_calendars(acc, include_hidden=True)) - len(_calendars(acc)),
             "address_books": [b["name"] for b in acc.get("addressbooks", [])],
         })
     return out
@@ -813,11 +814,144 @@ def _multistatus(raw: bytes, prop: str) -> list[tuple[str, str]]:
     return out
 
 
-def _calendar(acc: dict, name: str) -> dict:
-    for cal in acc.get("calendars", []):
+CAL_MODES = ("remind", "read", "hidden")
+DISCOVERY_TTL_S = 86400
+ALLDAY_REMIND_HOUR = 9
+
+
+def _cal_key(url: str) -> str:
+    return urllib.parse.unquote(url).rstrip("/")
+
+
+def _propfind(acc: dict, url: str, props: str, depth: str) -> ET.Element | None:
+    body = (f'<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" '
+            f'xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop>{props}</d:prop></d:propfind>')
+    status, raw, _ = _dav(acc, url, "PROPFIND", body, depth=depth)
+    if status != 207:
+        log.warning("PROPFIND %s returned %s", url, status)
+        return None
+    return ET.fromstring(raw)
+
+
+def _discover(acc: dict) -> list[dict] | None:
+    root_url = acc.get("caldav_discovery")
+    if not root_url:
+        return None
+    tree = _propfind(acc, root_url, "<d:current-user-principal/><c:calendar-home-set/>", "0")
+    if tree is None:
+        return None
+    home = tree.findtext(".//c:calendar-home-set/d:href", namespaces=NS)
+    if not home:
+        principal = tree.findtext(".//d:current-user-principal/d:href", namespaces=NS)
+        if principal:
+            ptree = _propfind(acc, urllib.parse.urljoin(root_url, principal), "<c:calendar-home-set/>", "0")
+            home = ptree.findtext(".//c:calendar-home-set/d:href", namespaces=NS) if ptree is not None else None
+    home_url = urllib.parse.urljoin(root_url, home) if home else root_url
+    tree = _propfind(acc, home_url, "<d:resourcetype/><d:displayname/><c:supported-calendar-component-set/>"
+                                    "<d:current-user-privilege-set/>", "1")
+    if tree is None:
+        return None
+    found = []
+    for resp in tree.findall("d:response", NS):
+        if resp.find(".//d:resourcetype/c:calendar", NS) is None:
+            continue
+        comps = [c.get("name") for c in resp.findall(".//c:supported-calendar-component-set/c:comp", NS)]
+        if comps and "VEVENT" not in comps:
+            continue
+        href = resp.findtext("d:href", default="", namespaces=NS)
+        url = urllib.parse.urljoin(home_url, href)
+        name = (resp.findtext(".//d:displayname", default="", namespaces=NS) or "").strip() or \
+            urllib.parse.unquote(href.rstrip("/").rsplit("/", 1)[-1])
+        privs = resp.find(".//d:current-user-privilege-set", NS)
+        read_only = privs is not None and not any(
+            privs.find(f".//d:privilege/d:{p}", NS) is not None for p in ("write", "write-content", "all"))
+        found.append({"name": name, "url": url, "read_only": read_only})
+    return found
+
+
+def _refresh_calendars(acc: dict, force: bool = False) -> None:
+    known = _state().get("discovered", {}).get(acc["id"])
+    if not force and known and known.get("at", 0) > time.time() - DISCOVERY_TTL_S:
+        return
+    try:
+        found = _discover(acc)
+    except Exception as exc:
+        log.warning("calendar discovery %s: %s", acc["id"], exc)
+        found = None
+    if found is not None:
+        _update_state(lambda st: st.setdefault("discovered", {}).__setitem__(acc["id"], {"at": time.time(),
+                                                                                         "calendars": found}))
+
+
+def _calendars(acc: dict, include_hidden: bool = False) -> list[dict]:
+    cals, seen, names = [], set(), set()
+    configured = [dict(c, read_only=not c.get("writable", True), configured=True) for c in acc.get("calendars", [])]
+    discovered = (_state().get("discovered", {}).get(acc["id"]) or {}).get("calendars", [])
+    settings = _state().get("calendars", {}).get(acc["id"], {})
+    for cal in configured + [dict(c, configured=False) for c in discovered]:
+        key = _cal_key(cal["url"])
+        if key in seen:
+            continue
+        seen.add(key)
+        name = cal["name"]
+        n = 2
+        while name.casefold() in names:
+            name, n = f"{cal['name']} ({n})", n + 1
+        names.add(name.casefold())
+        default_mode = ("remind" if cal.get("remind", True) else "read") if cal["configured"] else "read"
+        conf = settings.get(key, {})
+        cals.append({"name": name, "url": cal["url"], "key": key, "read_only": cal["read_only"],
+                     "mode": conf.get("mode", default_mode), "lead_min": int(conf.get("lead_min", 15)),
+                     "edit": bool(conf.get("edit", not cal["read_only"])) and not cal["read_only"]})
+    return [c for c in cals if include_hidden or c["mode"] != "hidden"]
+
+
+def _calendar(acc: dict, name: str, include_hidden: bool = False) -> dict:
+    cals = _calendars(acc, include_hidden)
+    for cal in cals:
         if cal["name"].casefold() == name.casefold():
             return cal
-    raise BridgeError(f"no calendar {name!r} in {acc['id']}; calendars: {', '.join(c['name'] for c in acc.get('calendars', []))}")
+    raise BridgeError(f"no calendar {name!r} in {acc['id']}; calendars: {', '.join(c['name'] for c in cals)}")
+
+
+def _apply_calendar(acc_id: str, key: str, changes: dict) -> None:
+    def put(st):
+        st.setdefault("calendars", {}).setdefault(acc_id, {}).setdefault(key, {}).update(changes)
+    _update_state(put)
+
+
+def op_calendar_mode(req) -> dict:
+    acc = _account(req["account"])
+    if _connected(acc):
+        _refresh_calendars(acc)
+    cal = _calendar(acc, req["calendar"], include_hidden=True)
+    changes = {}
+    if req.get("mode"):
+        if req["mode"] not in CAL_MODES:
+            raise BridgeError("mode must be remind, read or hidden")
+        changes["mode"] = req["mode"]
+    if req.get("lead_min") is not None:
+        lead = int(req["lead_min"])
+        if not 1 <= lead <= 20160:
+            raise BridgeError("lead_min must be between 1 and 20160 (14 days)")
+        changes["lead_min"] = lead
+    if req.get("edit") is not None:
+        if req["edit"] and cal["read_only"]:
+            raise BridgeError(f"calendar {cal['name']} is read-only on the server")
+        changes["edit"] = bool(req["edit"])
+    if not changes:
+        return {k: cal[k] for k in ("name", "mode", "lead_min", "edit", "read_only")}
+    if cal["mode"] == "hidden" and changes.get("mode", "hidden") != "hidden":
+        return {"pending": _new_pending("calendar_mode", {"account": acc["id"], "calendar": cal["name"],
+                                                          "key": cal["key"], "changes": changes})}
+    _apply_calendar(acc["id"], cal["key"], changes)
+    cal = _calendar(acc, cal["name"], include_hidden=True)
+    return {k: cal[k] for k in ("name", "mode", "lead_min", "edit", "read_only")}
+
+
+def _do_calendar_mode(payload: dict) -> str:
+    _apply_calendar(payload["account"], payload["key"], payload["changes"])
+    return "applied"
 
 
 def _to_dt(value: str, end_of_day: bool = False) -> datetime:
@@ -856,6 +990,7 @@ def _events(acc: dict, cal: dict, start: datetime, end: datetime) -> list[dict]:
                     "end": _fmt(dtend.dt) if dtend else "", "all_day": not isinstance(dtstart.dt, datetime) if dtstart else False,
                     "location": str(ev.get("LOCATION", "")), "description": str(ev.get("DESCRIPTION", ""))[:1000],
                     "recurring": bool(ev.get("RRULE") or ev.get("RECURRENCE-ID")),
+                    "lead_min": cal.get("lead_min", 15),
                 })
         except Exception as exc:
             log.warning("bad event %s: %s", href, exc)
@@ -870,20 +1005,50 @@ def op_events(req) -> list[dict]:
     for acc in _config().get("accounts", []):
         if req.get("account") and acc["id"] != req["account"]:
             continue
-        for cal in acc.get("calendars", []):
+        if not _connected(acc):
+            if acc.get("calendars") or acc.get("caldav_discovery"):
+                errors.append(f"{acc['id']} not connected")
+            continue
+        _refresh_calendars(acc)
+        for cal in _calendars(acc):
             if req.get("calendar") and cal["name"].casefold() != req["calendar"].casefold():
                 continue
-            if req.get("reminders_only") and not cal.get("remind", True):
+            if req.get("reminders_only") and cal["mode"] != "remind":
                 continue
-            if not _connected(acc):
-                errors.append(f"{acc['id']} not connected")
-                break
             try:
                 out += _events(acc, cal, start, end)
             except BridgeError as exc:
                 errors.append(str(exc))
     out.sort(key=lambda e: e["start"])
     return {"events": out, "errors": errors}
+
+
+def op_reminders(_req) -> list[dict]:
+    now = datetime.now(TZ)
+    due = []
+    for acc in _config().get("accounts", []):
+        if not _connected(acc):
+            continue
+        _refresh_calendars(acc)
+        for cal in _calendars(acc):
+            if cal["mode"] != "remind":
+                continue
+            horizon = timedelta(minutes=cal["lead_min"]) + timedelta(days=1)
+            try:
+                events = _events(acc, cal, now - timedelta(hours=12), now + horizon)
+            except BridgeError as exc:
+                log.warning("reminders %s/%s: %s", acc["id"], cal["name"], exc)
+                continue
+            for ev in events:
+                if ev["all_day"]:
+                    d = date.fromisoformat(ev["start"][:10])
+                    begins = datetime(d.year, d.month, d.day, ALLDAY_REMIND_HOUR, tzinfo=TZ)
+                else:
+                    begins = datetime.fromisoformat(ev["start"])
+                minutes = (begins - now).total_seconds() / 60
+                if 0 <= minutes <= cal["lead_min"]:
+                    due.append(dict(ev, minutes=round(minutes)))
+    return due
 
 
 def _ics(req: dict, uid: str) -> str:
@@ -915,8 +1080,7 @@ def _ics(req: dict, uid: str) -> str:
 def op_event_save(req) -> dict:
     acc = _account(req["account"])
     cal = _calendar(acc, req["calendar"])
-    if not cal.get("writable", True):
-        raise BridgeError(f"calendar {cal['name']} is read-only")
+    _check_edit(cal)
     if not req.get("summary") or not req.get("start"):
         raise BridgeError("an event needs summary and start")
     _to_dt(req["start"])
@@ -930,6 +1094,7 @@ def op_event_save(req) -> dict:
 def _do_event_save(payload: dict) -> str:
     acc = _account(payload["account"])
     cal = _calendar(acc, payload["calendar"])
+    _check_edit(cal)
     href = payload.get("href")
     url = urllib.parse.urljoin(cal["url"].rstrip("/") + "/", href) if href else \
         cal["url"].rstrip("/") + "/" + urllib.parse.quote(payload["uid"]) + ".ics"
@@ -941,9 +1106,17 @@ def _do_event_save(payload: dict) -> str:
     return "saved"
 
 
+def _check_edit(cal: dict) -> None:
+    if cal["read_only"]:
+        raise BridgeError(f"calendar {cal['name']} is read-only")
+    if not cal["edit"]:
+        raise BridgeError(f"the owner does not allow changes in calendar {cal['name']}")
+
+
 def op_event_delete(req) -> dict:
     acc = _account(req["account"])
     cal = _calendar(acc, req["calendar"])
+    _check_edit(cal)
     if not req.get("href"):
         raise BridgeError("pass the event's href from calendar_events")
     return {"pending": _new_pending("event_delete", {"account": acc["id"], "calendar": cal["name"],
@@ -953,6 +1126,7 @@ def op_event_delete(req) -> dict:
 def _do_event_delete(payload: dict) -> str:
     acc = _account(payload["account"])
     cal = _calendar(acc, payload["calendar"])
+    _check_edit(cal)
     url = urllib.parse.urljoin(cal["url"].rstrip("/") + "/", payload["href"])
     status, raw, _ = _dav(acc, url, "DELETE", depth=None)
     if status not in (200, 204, 404):
@@ -1056,7 +1230,7 @@ def op_pending(req) -> dict:
     if decision != "approve":
         return {"kind": kind, "result": _do_drop_draft(payload) if kind == "send" else "cancelled"}
     runner = {"send": _do_send, "event_save": _do_event_save, "event_delete": _do_event_delete,
-              "folder_mode": _do_folder_mode}[kind]
+              "folder_mode": _do_folder_mode, "calendar_mode": _do_calendar_mode}[kind]
     try:
         return {"kind": kind, "result": runner(payload)}
     except Exception:
@@ -1282,7 +1456,8 @@ def _poller() -> None:
 
 OPS = {
     "accounts": op_accounts, "folders": op_folders, "list": op_list, "search": op_search, "read": op_read,
-    "code": op_code, "thread": op_thread, "folder_mode": op_folder_mode, "mark": op_mark, "draft": op_draft, "events": op_events, "event_save": op_event_save,
+    "code": op_code, "thread": op_thread, "folder_mode": op_folder_mode, "calendar_mode": op_calendar_mode,
+    "reminders": op_reminders, "mark": op_mark, "draft": op_draft, "events": op_events, "event_save": op_event_save,
     "event_delete": op_event_delete, "contacts": op_contacts, "pending": op_pending,
     "login_link": op_login_link, "disconnect": op_disconnect, "notify": op_notify,
 }
@@ -1422,6 +1597,21 @@ class WebHandler(BaseHTTPRequestHandler):
                 mode = (form.get(f"f{i}") or [""])[0]
                 if mode in FOLDER_MODES and mode != _mode(acc["id"], name):
                     _apply_folder_mode(acc["id"], name, mode)
+            current = {c["key"]: c for c in _calendars(acc, include_hidden=True)}
+            for i, key in enumerate(entry.get("cals") or []):
+                cal = current.get(key)
+                if not cal:
+                    continue
+                changes = {}
+                mode = (form.get(f"c{i}_mode") or [""])[0]
+                if mode in CAL_MODES:
+                    changes["mode"] = mode
+                lead = (form.get(f"c{i}_lead") or [""])[0]
+                if lead.isdigit() and 1 <= int(lead) <= 20160:
+                    changes["lead_min"] = int(lead)
+                if not cal["read_only"]:
+                    changes["edit"] = bool(form.get(f"c{i}_edit"))
+                _apply_calendar(acc["id"], key, changes)
             with _lock:
                 _links.pop(key, None)
             self._send(200, _page(f'<p class="ok">Сохранено. {html.escape(acc["email"])} подключён, страницу можно закрыть.</p>'))
@@ -1466,6 +1656,9 @@ class WebHandler(BaseHTTPRequestHandler):
         except Exception:
             names = []
         entry["folders"] = names
+        _refresh_calendars(acc, force=True)
+        cals = _calendars(acc, include_hidden=True)
+        entry["cals"] = [c["key"] for c in cals]
         labels = {"watch": "Следить", "read": "По просьбе", "hidden": "Скрыта"}
         rows = []
         for i, name in enumerate(names):
@@ -1477,7 +1670,26 @@ class WebHandler(BaseHTTPRequestHandler):
                      '<b>По просьбе</b> — читает, только когда вы попросите. <b>Скрыта</b> — бот её не видит вообще. '
                      'Изменить потом можно в чате с ботом; открыть скрытую папку — только с вашего подтверждения.</small></p>'
                      '<form method="post"><input type="hidden" name="step" value="folders"><table>' + "".join(rows) +
-                     '</table><button>Сохранить</button></form>')
+                     '</table>' + self._calendars_block(cals) + '<button>Сохранить</button></form>')
+
+    def _calendars_block(self, cals: list[dict]) -> str:
+        if not cals:
+            return ""
+        modes = {"remind": "Напоминать", "read": "Читать", "hidden": "Скрыт"}
+        leads = [(5, "5 мин"), (15, "15 мин"), (30, "30 мин"), (60, "1 час"), (120, "2 часа"), (1440, "1 день"),
+                 (2880, "2 дня")]
+        rows = []
+        for i, c in enumerate(cals):
+            mode = "".join(f'<option value="{m}"{" selected" if m == c["mode"] else ""}>{t}</option>' for m, t in modes.items())
+            lead_opts = leads if any(v == c["lead_min"] for v, _ in leads) else leads + [(c["lead_min"], f'{c["lead_min"]} мин')]
+            lead = "".join(f'<option value="{v}"{" selected" if v == c["lead_min"] else ""}>за {t}</option>' for v, t in lead_opts)
+            edit = ('<small>только чтение</small>' if c["read_only"] else
+                    f'<label class="opt"><input type="checkbox" name="c{i}_edit" value="1"{" checked" if c["edit"] else ""}> менять</label>')
+            rows.append(f'<tr><td>{html.escape(c["name"])}</td><td><select name="c{i}_mode">{mode}</select></td>'
+                        f'<td><select name="c{i}_lead">{lead}</select></td><td>{edit}</td></tr>')
+        return ('<h3>Календари</h3><p><small><b>Напоминать</b> — бот видит события и напоминает заранее. <b>Читать</b> — '
+                'видит, не напоминает. <b>Скрыт</b> — не видит. <b>Менять</b> — бот может предлагать новые и '
+                'изменённые встречи; каждое изменение всё равно ждёт вашей кнопки.</small></p><table>' + "".join(rows) + '</table>')
 
     def _verify(self, acc: dict) -> None:
         conn = _imap(acc)

@@ -23,6 +23,7 @@ provides_tools:
   - mail_draft
   - mail_get_code
   - calendar_events
+  - calendar_mode
   - calendar_save
   - calendar_delete
   - contacts_search

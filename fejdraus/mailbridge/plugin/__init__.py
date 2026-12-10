@@ -25,8 +25,7 @@ logger = logging.getLogger(__name__)
 TOOLSET = "mailbridge"
 SOCKET = "/run/mailbridge/mailbridge.sock"
 CODE_WAIT_S = 180
-REMIND_LEAD_MIN = 15
-REMIND_EVERY_S = 300
+REMIND_EVERY_S = 120
 MAIL_BATCH_S = 30
 _CTX = None
 _started = False
@@ -136,6 +135,15 @@ def _card(pending: dict) -> str:
         if ev.get("description"):
             lines.append(_e(_cut(ev["description"], 1000)))
         return "\n".join(lines)
+    if kind == "calendar_mode":
+        ch = pending["changes"]
+        bits = [f"режим: {CAL_RU.get(ch['mode'], ch['mode'])}"] if ch.get("mode") else []
+        if ch.get("lead_min"):
+            bits.append(f"напоминать за {ch['lead_min']} мин")
+        if "edit" in ch:
+            bits.append("менять: " + ("да" if ch["edit"] else "нет"))
+        return (f"🔓 <b>Открыть боту скрытый календарь</b> «{_e(pending['calendar'])}» ({_e(pending['account'])})?\n"
+                + _e(", ".join(bits)))
     if kind == "folder_mode":
         return (f"🔓 <b>Открыть боту скрытую папку</b> «{_e(pending['folder'])}» ({_e(pending['account'])})?\n"
                 f"Новый режим: {FOLDER_RU.get(pending['mode'], pending['mode'])}")
@@ -143,7 +151,8 @@ def _card(pending: dict) -> str:
 
 
 ACTION_LABELS = {"send": ("✅ Отправить", "✖️ Не отправлять"), "event_save": ("✅ Сохранить", "✖️ Отмена"),
-                 "event_delete": ("🗑 Удалить", "✖️ Оставить"), "folder_mode": ("🔓 Открыть", "✖️ Оставить скрытой")}
+                 "event_delete": ("🗑 Удалить", "✖️ Оставить"), "folder_mode": ("🔓 Открыть", "✖️ Оставить скрытой"),
+                 "calendar_mode": ("🔓 Открыть", "✖️ Оставить скрытым")}
 
 
 def _ask(pending: dict) -> str:
@@ -283,6 +292,19 @@ def t_events(a):
     return out
 
 
+CAL_RU = {"remind": "напоминать", "read": "читать", "hidden": "скрыт"}
+
+
+def t_calendar_mode(a):
+    args = {k: a[k] for k in ("account", "calendar", "mode", "lead_min", "edit") if a.get(k) is not None}
+    res = _call("calendar_mode", **args)
+    if "pending" in res:
+        return _ask(res["pending"])
+    return (f"{res['name']}: {res['mode']}, reminder {res['lead_min']} min before, "
+            f"changes {'allowed (each still needs his button)' if res['edit'] else 'not allowed'}"
+            + (", read-only on the server" if res["read_only"] else ""))
+
+
 def t_save(a):
     keys = ("account", "calendar", "summary", "start", "end", "all_day", "location", "description", "uid", "href")
     return _ask(_call("event_save", **{k: a[k] for k in keys if k in a})["pending"])
@@ -387,6 +409,14 @@ TOOLS = [
     (_schema("calendar_events", "Events from the owner's calendars in a date range (recurring ones expanded).",
              {"start": _WHEN, "end": _WHEN, "calendar": {"type": "string", "description": "One calendar by name; default all."},
               "account": _ACC}, []), t_events, "📅"),
+    (_schema("calendar_mode", "Show or change how a calendar is treated: mode remind (you see events and the owner "
+             "gets a reminder lead_min minutes before), read (you see events, no reminders) or hidden (you cannot "
+             "see it); edit says whether you may propose changes in it (each still needs his button). Hiding or "
+             "changing reminders takes effect at once; un-hiding becomes a card he must confirm. Only on his word.",
+             {"account": _ACC, "calendar": {"type": "string", "description": "Calendar name from mail_accounts or from the owner."},
+              "mode": {"type": "string", "enum": ["remind", "read", "hidden"]},
+              "lead_min": {"type": "integer", "description": "Reminder lead in minutes, e.g. 15, 60, 1440 for a day."},
+              "edit": {"type": "boolean"}}, ["account", "calendar"]), t_calendar_mode, "🗓"),
     (_schema("calendar_save", "Create an event, or change one (pass its uid and href from calendar_events). "
              "Shown to the owner with a save button; nothing changes until he taps it.",
              {"account": _ACC, "calendar": {"type": "string"}, "summary": {"type": "string"}, "start": _WHEN,
@@ -427,7 +457,7 @@ async def _on_tap(update, _context) -> None:
             res = await asyncio.to_thread(_call, "pending", 120, id=rid, decision=decision)
             done = {"sent": "✅ Отправлено", "saved": "✅ Сохранено", "deleted": "✅ Удалено",
                     "draft deleted": "✖️ Не отправлено, черновик удалён", "cancelled": "✖️ Отменено",
-                    "applied": "✅ Папка открыта"}
+                    "applied": "✅ Открыто"}
             note = done.get(res["result"], res["result"])
         except BridgeError as exc:
             note = f"⚠️ Не получилось: {_e(exc)}"
@@ -526,27 +556,28 @@ def _remind() -> None:
     while True:
         try:
             now = time.time()
-            from datetime import datetime, timedelta
-            start = datetime.now().astimezone()
-            res = _call("events", start=start.isoformat(timespec="minutes"),
-                        end=(start + timedelta(hours=1)).isoformat(timespec="minutes"), reminders_only=True)
+            due = _call("reminders")
             path = _reminded_path()
             try:
                 done = json.loads(path.read_text())
             except Exception:
                 done = {}
-            done = {k: v for k, v in done.items() if v > now - 2 * 86400}
-            for ev in res["events"]:
-                if ev["all_day"]:
+            done = {k: v for k, v in done.items() if v > now - 3 * 86400}
+            from datetime import datetime
+            for ev in due:
+                key = f"{ev['account']}|{ev['uid']}|{ev['start']}|{ev['lead_min']}"
+                if key in done:
                     continue
-                begins = datetime.fromisoformat(ev["start"])
-                minutes = (begins - datetime.now().astimezone()).total_seconds() / 60
-                key = f"{ev['account']}|{ev['uid']}|{ev['start']}"
-                if 0 <= minutes <= REMIND_LEAD_MIN and key not in done:
-                    where = f"\n📍 {_e(ev['location'])}" if ev["location"] else ""
-                    _send(f"⏰ Через {max(1, round(minutes))} мин: <b>{_e(ev['summary'])}</b>\n"
-                          f"{_e(begins.strftime('%H:%M'))}, {_e(ev['calendar'])}{where}")
-                    done[key] = now
+                where = f"\n📍 {_e(ev['location'])}" if ev["location"] else ""
+                if ev["all_day"]:
+                    when = f"{_e(ev['start'][:10])}, весь день"
+                else:
+                    when = _e(datetime.fromisoformat(ev["start"]).strftime("%d.%m %H:%M"))
+                left = ev["minutes"]
+                ahead = f"Через {left} мин" if left < 120 else (f"Через {round(left / 60)} ч" if left < 2880
+                                                                  else f"Через {round(left / 1440)} дн")
+                _send(f"⏰ {ahead}: <b>{_e(ev['summary'])}</b>\n{when}, {_e(ev['calendar'])}{where}")
+                done[key] = now
             path.write_text(json.dumps(done))
         except Exception as exc:
             logger.debug("mailbridge reminders: %s", exc)

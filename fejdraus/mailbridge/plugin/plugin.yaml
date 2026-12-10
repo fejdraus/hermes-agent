@@ -1,0 +1,27 @@
+name: mailbridge
+label: Mail, calendars and contacts
+kind: standalone
+version: 1.0.0
+author: fejdraus
+description: >
+  The owner's mailboxes, calendars and address books through the mailbridge service, which runs as
+  its own Linux user and keeps passwords and tokens away from the bot. Sending mail and changing the
+  calendar wait for the owner's button; login codes from mail need his permission; new important
+  mail and upcoming meetings are announced in Telegram.
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - mail_accounts
+  - mail_connect
+  - mail_notify
+  - mail_folders
+  - mail_list
+  - mail_search
+  - mail_read
+  - mail_mark
+  - mail_draft
+  - mail_get_code
+  - calendar_events
+  - calendar_save
+  - calendar_delete
+  - contacts_search
+provides_hooks: []

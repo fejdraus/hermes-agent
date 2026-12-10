@@ -1,0 +1,28 @@
+[Unit]
+Description=mailbridge: mail, calendars and contacts for the bot, credentials kept under their own user
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mailbridge
+Group=mailbridge
+SupplementaryGroups=dietpi
+Environment=MAILBRIDGE_SOCKET_GROUP=dietpi
+ExecStart=/home/mailbridge/venv/bin/python -I /opt/mailbridge/server.py
+RuntimeDirectory=mailbridge
+RuntimeDirectoryMode=0711
+Restart=on-failure
+RestartSec=5
+MemoryMax=200M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/mailbridge
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

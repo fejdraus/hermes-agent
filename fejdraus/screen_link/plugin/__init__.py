@@ -120,6 +120,7 @@ CAPTCHA_JS = (
     "if(/^just a moment/i.test(document.title))return 1;"
     "if([...document.querySelectorAll('[name=\"g-recaptcha-response\"],[name=\"h-captcha-response\"],"
     "[name=\"cf-turnstile-response\"]')].some(e=>e.value))return 0;"
+    "if(document.querySelector('.geetest_lock_success'))return 0;"
     "return q('iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"]),iframe[src*=\"recaptcha/api2/bframe\"],"
     "iframe[src*=\"hcaptcha.com\"],iframe[src*=\"challenges.cloudflare.com\"],.geetest_holder,.geetest_box,"
     ".geetest_panel_box')?1:0})()"
@@ -464,6 +465,62 @@ def _recaptcha_audio(cdp: str, key: str) -> tuple[bool, str]:
         frame.close()
 
 
+GEETEST_JS = (
+    "(()=>{const q=s=>document.querySelector(s);const bg=q('.geetest_bg'),sl=q('.geetest_slice_bg'),bt=q('.geetest_btn');"
+    "if(!bg||!sl||!bt)return null;const u=e=>(getComputedStyle(e).backgroundImage.match(/url\\(\"?([^\")]+)/)||[])[1];"
+    "const r=e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height]};"
+    "if(!r(bg)[2])return null;return {bg:u(bg),slice:u(sl),bgr:r(bg),slr:r(sl),btr:r(bt)}})()"
+)
+
+
+def _gap_x(bg_png: bytes, slice_png: bytes, top: int) -> int:
+    """Left x (bg pixels) where the piece's outline best matches the background's edges, on the piece's own row."""
+    import io
+    import numpy as np
+    from PIL import Image
+    bg = np.asarray(Image.open(io.BytesIO(bg_png)).convert("L"), dtype=np.float32)
+    piece = np.asarray(Image.open(io.BytesIO(slice_png)).convert("RGBA"))
+    alpha = piece[..., 3] > 128
+    ys, xs = np.nonzero(alpha)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    mask = alpha[y0:y1, x0:x1]
+    inner = mask.copy()
+    inner[1:-1, 1:-1] = mask[1:-1, 1:-1] & mask[:-2, 1:-1] & mask[2:, 1:-1] & mask[1:-1, :-2] & mask[1:-1, 2:]
+    edge = mask & ~inner
+    gy, gx = np.gradient(bg)
+    grad = np.hypot(gx, gy)
+    h, w = mask.shape
+    row = top + y0
+    best, best_x = -1.0, 0
+    for x in range(int(w * 0.6), bg.shape[1] - w):
+        window = grad[row:row + h, x:x + w]
+        if window.shape != mask.shape:
+            continue
+        score = window[edge].mean()
+        if score > best:
+            best, best_x = score, x
+    return best_x - x0
+
+
+def _geetest_slide(ws_url: str) -> str:
+    import io
+    from PIL import Image
+    info = _js(ws_url, GEETEST_JS)
+    if not info or not info.get("bg") or not info.get("slice"):
+        return ""
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "Mozilla/5.0")]
+    bg_png = opener.open(info["bg"], timeout=15).read()
+    slice_png = opener.open(info["slice"], timeout=15).read()
+    scale = info["bgr"][2] / Image.open(io.BytesIO(bg_png)).size[0]
+    top = round((info["slr"][1] - info["bgr"][1]) / scale)
+    gap = _gap_x(bg_png, slice_png, top)
+    dx = gap * scale - (info["slr"][0] - info["bgr"][0])
+    bx, by, bw, bh = info["btr"]
+    _drag(ws_url, bx + bw / 2, by + bh / 2, bx + bw / 2 + dx, by + bh / 2)
+    return f"slid the GeeTest piece {dx:.0f}px"
+
+
 def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
     import base64
     import io
@@ -477,6 +534,10 @@ def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
         ws_url = page["webSocketDebuggerUrl"]
         if step and not _js(ws_url, CAPTCHA_JS) and history and history[-1] != "waited":
             return True, f"passed after {step} step(s)"
+        if (slid := _geetest_slide(ws_url)):
+            history.append(slid)
+            time.sleep(3)
+            continue
         css = _cdp_call(ws_url, "Page.getLayoutMetrics", {}).get("cssVisualViewport", {})
         jpeg = base64.b64decode(_cdp_call(ws_url, "Page.captureScreenshot", {"format": "jpeg", "quality": 70})["data"])
         w, h = Image.open(io.BytesIO(jpeg)).size

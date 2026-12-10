@@ -10,4 +10,6 @@ requires_hermes: ">=0.21.5"
 provides_tools:
   - screen_ask_owner
   - captcha_try
-provides_hooks: []
+provides_hooks:
+  - pre_tool_call
+  - post_tool_call

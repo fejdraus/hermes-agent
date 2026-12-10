@@ -1,0 +1,12 @@
+name: screen_link
+label: Screen link
+kind: standalone
+version: 1.0.0
+author: fejdraus
+description: >
+  When the bot is stuck on a CAPTCHA, a login check or anything a person must do on its screen, it
+  sends its owner a one-time link that opens only this bot's screen with control, for a few minutes.
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - screen_ask_owner
+provides_hooks: []

@@ -1,0 +1,15 @@
+[Unit]
+Description=One-time public links to the bots screens (Bot Desktop)
+After=network-online.target
+
+[Service]
+Environment=HERMES_HOME=/home/dietpi/.hermes
+WorkingDirectory=/home/dietpi/.hermes/screen_link
+ExecStart=/home/dietpi/.hermes/tools/python-3.14.9+20261021-linux-x64/bin/python3 -I -c "import sys; sys.path.insert(0, \"/home/dietpi/.hermes/hermes-agent\"); import hermes_bootstrap; sys.path.insert(0, \"/home/dietpi/.hermes/screen_link\"); import server; server.main()"
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5
+MemoryMax=300M
+
+[Install]
+WantedBy=default.target

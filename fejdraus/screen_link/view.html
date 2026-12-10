@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Страница бота</title>
+<style>
+  html, body { margin: 0; background: #111; color: #eee; font: 15px system-ui; }
+  header { position: sticky; top: 0; display: flex; gap: 8px; align-items: center; padding: 8px 10px; background: #1d1d1d; z-index: 1; }
+  header p { flex: 1; margin: 0; }
+  button { font: inherit; padding: 8px 12px; border: 0; border-radius: 8px; background: #333; color: #eee; }
+  #done { background: #2e7d32; color: #fff; }
+  #state { padding: 4px 10px; font-size: 13px; color: #aaa; }
+  #page { display: block; width: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
+  footer { position: sticky; bottom: 0; display: flex; gap: 6px; padding: 8px 10px; background: #1d1d1d; }
+  footer input { flex: 1; min-width: 0; font: inherit; padding: 8px; border-radius: 8px; border: 1px solid #444; background: #000; color: #eee; }
+</style>
+<header><p>{{REASON}}</p><button id="done">Готово</button></header>
+<div id="state">Подключение…</div>
+<img id="page" alt="">
+<footer>
+  <input id="text" placeholder="Текст для поля на странице" autocomplete="off">
+  <button id="send">Ввести</button><button data-key="Backspace">⌫</button><button data-key="Enter">⏎</button><button data-scroll="-400">▲</button><button data-scroll="400">▼</button>
+</footer>
+<form id="f" method="post" action="/s/done"></form>
+<script>
+  const img = document.getElementById("page"), state = document.getElementById("state");
+  let size = { w: 1, h: 1 }, lastUrl = null, down = false;
+  const ws = new WebSocket(`wss://${location.host}/s/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { state.textContent = "Вы управляете страницей бота. Нажимайте прямо на картинку."; };
+  ws.onclose = () => { state.textContent = "Соединение закрыто. Если не нажали «Готово», обновите страницу."; };
+  ws.onmessage = (e) => {
+    const bytes = new Uint8Array(e.data), nl = bytes.indexOf(10);
+    size = JSON.parse(new TextDecoder().decode(bytes.subarray(0, nl)));
+    const url = URL.createObjectURL(new Blob([bytes.subarray(nl + 1)], { type: "image/jpeg" }));
+    img.src = url;
+    if (lastUrl) URL.revokeObjectURL(lastUrl);
+    lastUrl = url;
+  };
+  const send = (o) => { if (ws.readyState === 1) ws.send(JSON.stringify(o)); };
+  const at = (e) => {
+    const r = img.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * size.w / r.width, y: (e.clientY - r.top) * size.h / r.height };
+  };
+  img.addEventListener("pointerdown", (e) => { e.preventDefault(); img.setPointerCapture(e.pointerId); down = true;
+    send({ t: "mouse", type: "mouseMoved", ...at(e), button: "none" });
+    send({ t: "mouse", type: "mousePressed", ...at(e), button: "left", clickCount: 1 }); });
+  img.addEventListener("pointermove", (e) => { if (down) send({ t: "mouse", type: "mouseMoved", ...at(e), button: "left" }); });
+  img.addEventListener("pointerup", (e) => { down = false; send({ t: "mouse", type: "mouseReleased", ...at(e), button: "left", clickCount: 1 }); });
+  img.addEventListener("wheel", (e) => { e.preventDefault(); send({ t: "mouse", type: "mouseWheel", ...at(e), deltaY: e.deltaY }); }, { passive: false });
+  const text = document.getElementById("text");
+  document.getElementById("send").onclick = () => { if (text.value) { send({ t: "text", text: text.value }); text.value = ""; } };
+  text.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); document.getElementById("send").click(); } });
+  document.querySelectorAll("[data-key]").forEach((b) => b.onclick = () => send({ t: "key", key: b.dataset.key }));
+  document.querySelectorAll("[data-scroll]").forEach((b) => b.onclick = () => send({ t: "mouse", type: "mouseWheel", x: size.w / 2, y: size.h / 2, deltaY: +b.dataset.scroll }));
+  document.getElementById("done").onclick = () => { ws.close(); document.getElementById("f").submit(); };
+</script>
+</html>

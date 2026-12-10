@@ -109,27 +109,6 @@ def _captcha_settings() -> tuple[bool, int]:
     return bool(cfg.get("captcha_self_solve")), max(1, min(int(cfg.get("captcha_max_attempts") or 3), 5))
 
 
-def _captcha_try(args: dict) -> str:
-    from urllib.parse import urlparse
-    from hermes_constants import hermes_home_key
-    enabled, limit = _captcha_settings()
-    if not enabled:
-        return "Solving CAPTCHAs yourself is off for this bot. Call screen_ask_owner now."
-    host = urlparse(str(args.get("url") or "")).hostname or "?"
-    now = time.time()
-    key = (hermes_home_key(), host)
-    recent = [t for t in _tries.get(key, []) if now - t < TRY_WINDOW_S]
-    if len(recent) >= limit:
-        _tries[key] = recent
-        return f"Attempt limit reached ({limit} on {host} in 30 minutes). Do not try again: call screen_ask_owner now."
-    recent.append(now)
-    _tries[key] = recent
-    return (f"Go: attempt {len(recent)} of {limit} on {host}. Try once (tick the checkbox, read the text, or pick the "
-            "tiles from a screenshot), then check the page. If it is still there, call captcha_try again before the "
-            "next attempt.")
-
-
-GRANT_S = 120
 BROWSER_ACTS = frozenset({"browser_exec", "browser_cdp"})
 CARD_TOOLS = frozenset({"browser_exec", "browser_cdp", "browser_dialog", "browser_vault"})
 CARD_EVERY_S = 3.0
@@ -137,6 +116,8 @@ CAPTCHA_JS = (
     "(()=>{const v=e=>{const r=e.getBoundingClientRect();return r.width>20&&r.height>20};"
     "const q=s=>[...document.querySelectorAll(s)].some(v);"
     "if(/^just a moment/i.test(document.title))return 1;"
+    "if([...document.querySelectorAll('[name=\"g-recaptcha-response\"],[name=\"h-captcha-response\"],"
+    "[name=\"cf-turnstile-response\"]')].some(e=>e.value))return 0;"
     "return q('iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"]),iframe[src*=\"recaptcha/api2/bframe\"],"
     "iframe[src*=\"hcaptcha.com\"],iframe[src*=\"challenges.cloudflare.com\"]')?1:0})()"
 )
@@ -168,11 +149,6 @@ def _cdp_call(page_ws: str, method: str, params: dict) -> dict:
     return {}
 
 
-def _granted(host: str) -> bool:
-    from hermes_constants import hermes_home_key
-    return any(time.time() - t < GRANT_S for t in _tries.get((hermes_home_key(), host), []))
-
-
 def _guard(tool_name: str = "", task_id: str = "", **_kw):
     if tool_name not in BROWSER_ACTS:
         return None
@@ -192,11 +168,9 @@ def _guard(tool_name: str = "", task_id: str = "", **_kw):
             return None
         from urllib.parse import urlparse
         host = urlparse(page.get("url", "")).hostname or "?"
-        if _granted(host):
-            return None
         return {"action": "block", "message": (
-            f"A CAPTCHA is on {host}. Browser actions there are paused: call captcha_try with the page URL first "
-            "and follow its answer (it may tell you to call screen_ask_owner).")}
+            f"A CAPTCHA is on {host}, so browser actions there are paused. Do not try to solve it yourself: call "
+            "captcha_solve. If it is not solved or solving is off, call screen_ask_owner.")}
     except Exception:
         logger.debug("screen_link: captcha guard skipped", exc_info=True)
         return None
@@ -274,6 +248,157 @@ def _card_hook(tool_name: str = "", task_id: str = "", turn_id: str = "", **_kw)
     return None
 
 
+SOLVER_MODEL = "MiniMax-M3.1-Flash"
+SOLVER_URL = "https://api.minimax.io/anthropic/v1/messages"
+SOLVER_STEPS = 6
+SOLVER_PROMPT = (
+    "You see a screenshot ({w}x{h} px) of a web page with a CAPTCHA or 'are you human' check. Decide the ONE next "
+    "step to pass it and answer with JSON only, no prose:\n"
+    '{{"action": "click", "points": [[x, y], ...]}} - click these points in order (a checkbox, image tiles, then '
+    "the Verify/Next button as a separate later step);\n"
+    '{{"action": "type", "point": [x, y], "text": "..."}} - click the text field at point and type the text;\n'
+    '{{"action": "wait"}} - the check is still loading;\n'
+    '{{"action": "give_up", "why": "..."}} - it cannot be solved from the picture (a slider, audio only, unreadable).\n'
+    "Coordinates are pixels of this screenshot. Click centres of elements. Previous steps: {history}"
+)
+
+
+def _solver_key() -> str:
+    key = _secret("MINIMAX_API_KEY")
+    if not key:
+        raise RuntimeError("no MINIMAX_API_KEY for the CAPTCHA solver")
+    return key
+
+
+def _ask_solver(key: str, jpeg: bytes, w: int, h: int, history: list[str]) -> dict:
+    import base64
+    import re
+    body = {
+        "model": SOLVER_MODEL, "max_tokens": 4000,
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+        "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.b64encode(jpeg).decode()}},
+            {"type": "text", "text": SOLVER_PROMPT.format(w=w, h=h, history="; ".join(history) or "none")},
+        ]}],
+    }
+    req = urllib.request.Request(SOLVER_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        reply = json.load(r)
+    text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
+    match = re.search(r"\{.*\}", text, re.S)
+    return json.loads(match.group(0)) if match else {"action": "give_up", "why": "no JSON in reply"}
+
+
+def _click(ws_url: str, x: float, y: float) -> None:
+    for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+        _cdp_call(ws_url, "Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left",
+                                                       "buttons": 1 if typ == "mousePressed" else 0, "clickCount": 1})
+        time.sleep(0.08)
+
+
+def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
+    import base64
+    import io
+    from PIL import Image
+    history: list[str] = []
+    for step in range(SOLVER_STEPS):
+        page = _page(cdp)
+        ws_url = page["webSocketDebuggerUrl"]
+        if not _cdp_call(ws_url, "Runtime.evaluate", {"expression": CAPTCHA_JS, "returnByValue": True}).get("result", {}).get("value"):
+            return True, f"solved after {step} step(s)"
+        css = _cdp_call(ws_url, "Page.getLayoutMetrics", {}).get("cssVisualViewport", {})
+        jpeg = base64.b64decode(_cdp_call(ws_url, "Page.captureScreenshot", {"format": "jpeg", "quality": 70})["data"])
+        w, h = Image.open(io.BytesIO(jpeg)).size
+        sx, sy = css.get("clientWidth", w) / w, css.get("clientHeight", h) / h
+        if on_frame:
+            on_frame()
+        act = _ask_solver(key, jpeg, w, h, history)
+        kind = act.get("action")
+        if kind == "give_up":
+            return False, f"the solver gave up: {act.get('why', '')}"[:300]
+        if kind == "click":
+            points = [p for p in act.get("points") or [] if isinstance(p, list) and len(p) == 2][:12]
+            for x, y in points:
+                _click(ws_url, float(x) * sx, float(y) * sy)
+                time.sleep(0.3)
+            history.append(f"clicked {points}")
+        elif kind == "type" and isinstance(act.get("point"), list):
+            x, y = act["point"][:2]
+            _click(ws_url, float(x) * sx, float(y) * sy)
+            _cdp_call(ws_url, "Input.insertText", {"text": str(act.get("text", ""))[:100]})
+            history.append(f"typed into {act['point']}")
+        else:
+            history.append("waited")
+        time.sleep(2.5)
+    page = _page(cdp)
+    gone = not _cdp_call(page["webSocketDebuggerUrl"], "Runtime.evaluate", {"expression": CAPTCHA_JS, "returnByValue": True}).get("result", {}).get("value")
+    return gone, "solved" if gone else f"still there after {SOLVER_STEPS} steps"
+
+
+def _captcha_solve(args: dict, kw: dict) -> str:
+    from urllib.parse import urlparse
+    from hermes_constants import hermes_home_key
+    enabled, limit = _captcha_settings()
+    if not enabled:
+        return "Solving CAPTCHAs automatically is off for this bot. Call screen_ask_owner now."
+    cdp = _cdp_url(kw.get("task_id"))
+    if not cdp.startswith("ws://127.0.0.1:"):
+        return "No open local browser page. Open the page with the CAPTCHA first."
+    page = _page(cdp)
+    host = urlparse(page.get("url", "")).hostname or "?"
+    now = time.time()
+    key = (hermes_home_key(), host)
+    recent = [t for t in _tries.get(key, []) if now - t < TRY_WINDOW_S]
+    if len(recent) >= limit:
+        _tries[key] = recent
+        return f"Already tried {limit} times on {host} in the last 30 minutes. Call screen_ask_owner now."
+    _tries[key] = recent + [now]
+    bot_token, chat = _owner_bot()
+    card_key = kw.get("turn_id") or kw.get("task_id") or "default"
+    ok, detail = _solve(cdp, _solver_key(), on_frame=lambda: _card_update(card_key, cdp, bot_token, chat))
+    if ok:
+        return f"The CAPTCHA on {host} is passed ({detail}). Look at the page and continue your task."
+    return f"Not solved ({detail}). Call screen_ask_owner now so the owner does it."
+
+
+def _cancel_unopened(home: str) -> int:
+    from bots.desktop import lease
+    if not STORE.exists():
+        return 0
+    with open(STORE.with_suffix(".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            data = json.loads(STORE.read_text())
+        except ValueError:
+            return 0
+        gone = {k: v for k, v in data.items() if v.get("home") == home}
+        if not gone:
+            return 0
+        for k in gone:
+            data.pop(k)
+        tmp = STORE.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, STORE)
+    for record in gone.values():
+        lease.release(record["viewer"], profile_key=home)
+    return len(gone)
+
+
+def _owner_turn_hook(platform: str = "", sender_id: str = "", **_kw):
+    try:
+        if platform != "telegram" or str(sender_id) != str(_owner_bot()[1]):
+            return None
+        from hermes_constants import get_hermes_home
+        if _cancel_unopened(str(get_hermes_home())):
+            logger.info("screen_link: the owner wrote again, unopened page links cancelled")
+    except Exception:
+        logger.debug("screen_link: owner turn hook skipped", exc_info=True)
+    return None
+
+
 def _wrap(fn, name: str):
     def handler(args: dict, **kw) -> str:
         try:
@@ -300,18 +425,14 @@ SCHEMA = {
 }
 
 
-TRY_SCHEMA = {
-    "name": "captcha_try",
+SOLVE_SCHEMA = {
+    "name": "captcha_solve",
     "description": (
-        "Call before EVERY attempt to solve a CAPTCHA or 'are you human' check yourself. It says whether this bot "
-        "may solve CAPTCHAs on its own and counts attempts per site; follow its answer. Not for logins or payments: "
-        "those always go to screen_ask_owner."
+        "Pass a CAPTCHA or 'are you human' check on your current browser page. A separate vision model looks at "
+        "the page and clicks through it; you do not click the CAPTCHA yourself. Returns whether it passed. If not, "
+        "or if it says solving is off, call screen_ask_owner. Not for logins or payments."
     ),
-    "parameters": {
-        "type": "object",
-        "properties": {"url": {"type": "string", "description": "URL of the page with the CAPTCHA."}},
-        "required": ["url"],
-    },
+    "parameters": {"type": "object", "properties": {}, "required": []},
 }
 
 
@@ -319,8 +440,9 @@ def register(ctx) -> None:
     ctx.register_tool(name=SCHEMA["name"], toolset="screen_link", schema=SCHEMA,
                       handler=_wrap(lambda a, kw: _ask(a, kw.get("task_id")), "screen_ask_owner"), emoji="🧩",
                       default_platforms=("telegram",))
-    ctx.register_tool(name=TRY_SCHEMA["name"], toolset="screen_link", schema=TRY_SCHEMA,
-                      handler=_wrap(lambda a, kw: _captcha_try(a), "captcha_try"), emoji="🧩",
+    ctx.register_tool(name=SOLVE_SCHEMA["name"], toolset="screen_link", schema=SOLVE_SCHEMA,
+                      handler=_wrap(_captcha_solve, "captcha_solve"), emoji="🧩",
                       default_platforms=("telegram",))
     ctx.register_hook("pre_tool_call", _guard)
     ctx.register_hook("post_tool_call", _card_hook)
+    ctx.register_hook("pre_llm_call", _owner_turn_hook)

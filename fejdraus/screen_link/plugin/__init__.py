@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -120,7 +121,8 @@ CAPTCHA_JS = (
     "if([...document.querySelectorAll('[name=\"g-recaptcha-response\"],[name=\"h-captcha-response\"],"
     "[name=\"cf-turnstile-response\"]')].some(e=>e.value))return 0;"
     "return q('iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"]),iframe[src*=\"recaptcha/api2/bframe\"],"
-    "iframe[src*=\"hcaptcha.com\"],iframe[src*=\"challenges.cloudflare.com\"]')?1:0})()"
+    "iframe[src*=\"hcaptcha.com\"],iframe[src*=\"challenges.cloudflare.com\"],.geetest_holder,.geetest_box,"
+    ".geetest_panel_box')?1:0})()"
 )
 _cards: dict[str, dict] = {}
 
@@ -251,21 +253,29 @@ def _card_hook(tool_name: str = "", task_id: str = "", turn_id: str = "", **_kw)
 
 SOLVER_MODEL = "MiniMax-M3.1-Flash"
 SOLVER_URL = "https://api.minimax.io/anthropic/v1/messages"
-SOLVER_STEPS = 6
+SOLVER_STEPS = 8
+STT_URL = "https://api.minimax.io/v1/speech_to_text"
 SOLVER_PROMPT = (
     "Describe the user interface in this {w}x{h} px screenshot of a web page. Report only what is visible, as JSON, "
     "no prose:\n"
-    '{{"widget": "checkbox" | "pictures" | "ticked" | "text" | "slider" | "loading" | "none",\n'
+    '{{"widget": "checkbox" | "start" | "pictures" | "ticked" | "text" | "slider" | "audio" | "loading" | "none",\n'
     ' "checkbox": [x, y] or null,\n'
     ' "instruction": "the instruction text shown above the pictures, or null",\n'
     ' "object": "the thing the instruction names, e.g. cars",\n'
     ' "grid": "3x3" or "4x4" or null,\n'
     ' "tiles": [{{"n": 1, "center": [x, y], "shows_object": true, "marked": false}}, ...],\n'
     ' "text_field": [x, y] or null, "text_shown": "distorted text in the picture, or null",\n'
-    ' "button": {{"label": "...", "center": [x, y]}} or null}}\n'
-    "\"checkbox\": a small square to tick next to a label; \"pictures\": a grid of photos with an instruction; "
-    "\"ticked\": the square already shows a green tick; \"marked\": the tile already shows a blue tick mark. "
+    ' "button": {{"label": "...", "center": [x, y]}} or null,\n'
+    ' "handle": [x, y] or null, "piece": [x, y] or null, "target": [x, y] or null}}\n'
+    "\"checkbox\": a small square to tick next to a label; \"start\": a box or button that opens a check, labelled "
+    "like 'Click to verify' or 'I am human' (give it as button); \"pictures\": a grid of photos with an instruction; "
+    "\"ticked\": the square already shows a green tick; \"marked\": the tile already shows a blue tick mark; "
+    "\"slider\": a knob to drag along a track, often with a puzzle piece and a matching gap in a picture - give the "
+    "knob centre as handle, the piece centre as piece and the gap centre (or the track's right end when there is no "
+    "picture) as target; \"audio\": a sound player with an answer field. "
     "Number tiles left to right, top to bottom, list every tile, and give centre pixel coordinates of this screenshot. "
+    "When the pictures are one image (no grid) where named objects or icons must be clicked, list each of those "
+    "objects as a tile in the order the instruction names them, with shows_object true. "
     "Previous steps: {history}"
 )
 
@@ -304,16 +314,169 @@ def _click(ws_url: str, x: float, y: float) -> None:
         time.sleep(0.08)
 
 
+def _drag(ws_url: str, x0: float, y0: float, x1: float, y1: float) -> None:
+    import math
+    import random
+
+    def move(typ: str, x: float, y: float) -> None:
+        _cdp_call(ws_url, "Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left",
+                                                       "buttons": 0 if typ == "mouseReleased" else 1, "clickCount": 1})
+
+    _cdp_call(ws_url, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x0 - 3, "y": y0 + 2, "button": "none"})
+    time.sleep(random.uniform(0.15, 0.35))
+    move("mousePressed", x0, y0)
+    time.sleep(random.uniform(0.1, 0.25))
+    over = random.uniform(3, 7) * (1 if x1 >= x0 else -1)
+    steps = random.randint(28, 42)
+    bend = random.uniform(-6, 6)
+    for i in range(1, steps + 1):
+        t = i / steps
+        ease = 1 - (1 - t) ** 3
+        x = x0 + (x1 + over - x0) * ease
+        y = y0 + (y1 - y0) * ease + bend * math.sin(math.pi * t) + random.uniform(-0.8, 0.8)
+        move("mouseMoved", x, y)
+        time.sleep(random.uniform(0.012, 0.03) * (1 + 2 * t))
+    for i in range(1, 5):
+        move("mouseMoved", x1 + over * (1 - i / 4), y1 + random.uniform(-0.5, 0.5))
+        time.sleep(random.uniform(0.03, 0.06))
+    time.sleep(random.uniform(0.1, 0.3))
+    move("mouseReleased", x1, y1)
+
+
+class _Frame:
+    """One DevTools session on the frame whose URL contains ``needle``: a cross-site frame is its own target
+    (frame-local coordinates), a same-site one lives in the page and is reached through an isolated world,
+    with clicks offset by the frame element's box."""
+
+    def __init__(self, cdp: str, needle: str):
+        from urllib.parse import urlparse
+        from websockets.sync.client import connect
+        port = urlparse(cdp).port
+        targets = _http_json(f"http://127.0.0.1:{port}/json/list")
+        own = next((t for t in targets if t.get("type") == "iframe" and needle in t.get("url", "")), None)
+        page = next((t for t in targets if t.get("type") == "page"), None)
+        target = own or page
+        if not target:
+            raise LookupError("no page")
+        self._ws = connect(target["webSocketDebuggerUrl"], open_timeout=3, close_timeout=1, max_size=None, proxy=None)
+        self._ids = itertools.count(1)
+        self.ctx, self.dx, self.dy = None, 0.0, 0.0
+        if own:
+            return
+        frame = self._find(self.call("Page.getFrameTree")["frameTree"], needle)
+        if not frame:
+            self.close()
+            raise LookupError(f"no frame with {needle}")
+        self.ctx = self.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "screen_link"})["executionContextId"]
+        self.call("DOM.getDocument", {"depth": 0})
+        owner = self.call("DOM.getFrameOwner", {"frameId": frame})
+        quad = self.call("DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]})["model"]["content"]
+        self.dx, self.dy = quad[0], quad[1]
+
+    def _find(self, node: dict, needle: str):
+        if needle in node["frame"].get("url", ""):
+            return node["frame"]["id"]
+        for child in node.get("childFrames") or []:
+            if found := self._find(child, needle):
+                return found
+        return None
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        n = next(self._ids)
+        self._ws.send(json.dumps({"id": n, "method": method, "params": params or {}}))
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            msg = json.loads(self._ws.recv(timeout=max(0.1, deadline - time.time())))
+            if msg.get("id") == n:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error'].get('message')}")
+                return msg.get("result") or {}
+        raise TimeoutError(method)
+
+    def js(self, expr: str):
+        params = {"expression": expr, "returnByValue": True}
+        if self.ctx is not None:
+            params["contextId"] = self.ctx
+        return self.call("Runtime.evaluate", params).get("result", {}).get("value")
+
+    def click(self, selector: str) -> bool:
+        rect = self.js(f"(()=>{{const e=document.querySelector({json.dumps(selector)});if(!e)return null;"
+                       "const r=e.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()")
+        if not rect:
+            return False
+        x, y = rect[0] + self.dx, rect[1] + self.dy
+        for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left",
+                                                   "buttons": 1 if typ == "mousePressed" else 0, "clickCount": 1})
+            time.sleep(0.08)
+        return True
+
+    def close(self) -> None:
+        self._ws.close()
+
+
+def _js(ws_url: str, expr: str):
+    return _cdp_call(ws_url, "Runtime.evaluate", {"expression": expr, "returnByValue": True}).get("result", {}).get("value")
+
+
+def _transcribe(key: str, audio: bytes) -> str:
+    import re
+    import requests
+    resp = requests.post(STT_URL, headers={"Authorization": f"Bearer {key}"}, data={"model": "asr-1.0"},
+                         files={"file": ("audio.mp3", audio, "audio/mpeg")}, timeout=60)
+    text = str((resp.json() if resp.ok else {}).get("text") or "")
+    return re.sub(r"[^\w\s]", "", text).strip().lower()
+
+
+def _recaptcha_audio(cdp: str, key: str) -> tuple[bool, str]:
+    try:
+        frame = _Frame(cdp, "/bframe")
+    except LookupError:
+        return False, "no reCAPTCHA challenge frame for the audio route"
+    try:
+        if not frame.js("!!document.querySelector('#audio-source')"):
+            if not frame.click("#recaptcha-audio-button"):
+                return False, "no audio button"
+            time.sleep(2.5)
+        src = frame.js("(document.querySelector('#audio-source')||{}).src||''")
+        if not src:
+            blocked = frame.js("(document.querySelector('.rc-doscaptcha-header-text')||{}).textContent||''")
+            return False, f"audio not offered{': ' + blocked if blocked else ''}"
+        opener = urllib.request.build_opener()
+        opener.addheaders = [("User-Agent", "Mozilla/5.0")]
+        words = _transcribe(key, opener.open(src, timeout=20).read())
+        if not words:
+            return False, "the audio could not be transcribed"
+        frame.js("document.querySelector('#audio-response').focus()")
+        frame.call("Input.insertText", {"text": words})
+        time.sleep(0.4)
+        if frame.js("document.querySelector('#audio-response').value") != words:
+            return False, "could not type the answer"
+        for typ in ("rawKeyDown", "char", "keyUp"):
+            frame.call("Input.dispatchKeyEvent", {"type": typ, "key": "Enter", "code": "Enter",
+                                                  "windowsVirtualKeyCode": 13, **({"text": "\r"} if typ == "char" else {})})
+        time.sleep(3)
+        if frame.js("(document.querySelector('#audio-response')||{}).value") == words:
+            frame.click("#recaptcha-verify-button")
+            time.sleep(3)
+        return True, f"answered the audio challenge ({len(words.split())} words)"
+    finally:
+        frame.close()
+
+
 def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
     import base64
     import io
     from PIL import Image
     history: list[str] = []
+    picture_rounds = 0
+    tried_audio = False
+    pt = lambda p: isinstance(p, list) and len(p) == 2
     for step in range(SOLVER_STEPS):
         page = _page(cdp)
         ws_url = page["webSocketDebuggerUrl"]
-        if not _cdp_call(ws_url, "Runtime.evaluate", {"expression": CAPTCHA_JS, "returnByValue": True}).get("result", {}).get("value"):
-            return True, f"solved after {step} step(s)"
+        if step and not _js(ws_url, CAPTCHA_JS) and history and history[-1] != "waited":
+            return True, f"passed after {step} step(s)"
         css = _cdp_call(ws_url, "Page.getLayoutMetrics", {}).get("cssVisualViewport", {})
         jpeg = base64.b64decode(_cdp_call(ws_url, "Page.captureScreenshot", {"format": "jpeg", "quality": 70})["data"])
         w, h = Image.open(io.BytesIO(jpeg)).size
@@ -322,11 +485,22 @@ def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
             on_frame()
         seen = _ask_solver(key, jpeg, w, h, history)
         widget = seen.get("widget")
-        pt = lambda p: isinstance(p, list) and len(p) == 2
-        if widget == "checkbox" and pt(seen.get("checkbox")):
+        if widget in ("none", "ticked") and not _js(ws_url, CAPTCHA_JS):
+            return (True, f"passed after {step} step(s)") if step else (False, "no check is visible on the page")
+        if widget == "start" and pt((seen.get("button") or {}).get("center")):
+            _click(ws_url, seen["button"]["center"][0] * sx, seen["button"]["center"][1] * sy)
+            history.append("opened the check")
+        elif widget == "checkbox" and pt(seen.get("checkbox")):
             _click(ws_url, seen["checkbox"][0] * sx, seen["checkbox"][1] * sy)
             history.append("ticked the checkbox")
+        elif widget in ("pictures", "audio") and (widget == "audio" or picture_rounds >= 3) and not tried_audio:
+            tried_audio = True
+            ok, detail = _recaptcha_audio(cdp, key)
+            history.append(detail)
+            if not ok and widget == "audio":
+                return False, detail
         elif widget == "pictures":
+            picture_rounds += 1
             todo = [t["center"] for t in seen.get("tiles") or []
                     if isinstance(t, dict) and t.get("shows_object") and not t.get("marked") and pt(t.get("center"))]
             button = seen.get("button") or {}
@@ -340,6 +514,12 @@ def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
                 history.append(f"pressed {button.get('label')}")
             else:
                 return False, "no tiles and no button found"
+        elif widget == "slider" and pt(seen.get("handle")) and pt(seen.get("target")):
+            hx, hy = seen["handle"]
+            start_x = seen["piece"][0] if pt(seen.get("piece")) else hx
+            dx = (seen["target"][0] - start_x) * sx
+            _drag(ws_url, hx * sx, hy * sy, hx * sx + dx, hy * sy)
+            history.append(f"dragged the knob by {dx:.0f}px")
         elif widget == "text" and pt(seen.get("text_field")) and seen.get("text_shown"):
             _click(ws_url, seen["text_field"][0] * sx, seen["text_field"][1] * sy)
             _cdp_call(ws_url, "Input.insertText", {"text": str(seen["text_shown"])[:60]})
@@ -353,8 +533,8 @@ def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
             return False, f"cannot handle this widget ({widget})"
         time.sleep(2.5)
     page = _page(cdp)
-    gone = not _cdp_call(page["webSocketDebuggerUrl"], "Runtime.evaluate", {"expression": CAPTCHA_JS, "returnByValue": True}).get("result", {}).get("value")
-    return gone, "solved" if gone else f"still there after {SOLVER_STEPS} steps"
+    gone = not _js(page["webSocketDebuggerUrl"], CAPTCHA_JS)
+    return gone, "passed" if gone else f"still there after {SOLVER_STEPS} steps"
 
 
 def _captcha_solve(args: dict, kw: dict) -> str:

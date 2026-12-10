@@ -320,6 +320,7 @@ def _summary(uid: str, msg, flags: str) -> dict:
         "flagged": "\\Flagged" in flags,
         "attachments": [p.get_filename() for p in msg.walk() if p.get_filename()],
         "may_contain_code": code,
+        "is_reply": bool(msg.get("In-Reply-To") or msg.get("References")),
     }
 
 
@@ -469,8 +470,91 @@ def op_read(req) -> dict:
         body = _mask(body)
     max_chars = int(req.get("max_chars") or 20000)
     info.update(cc=_hdr(msg.get("Cc")), message_id=_hdr(msg.get("Message-ID")),
+                in_reply_to=_hdr(msg.get("In-Reply-To")),
                 body=body[:max_chars], truncated=len(body) > max_chars)
     return info
+
+
+QUOTE_START = re.compile(r"^(>|-{2,}\s*(original message|исходное сообщение|пересылаемое сообщение)|on .{4,120} wrote:\s*$|"
+                         r".{4,120}(пишет|писал\(а\)|написал|написав\(ла\)|написала):\s*$|from: .+@)", re.I)
+MSGID_RE = re.compile(r"<[^<>\s]+>")
+
+
+def _strip_quotes(text: str) -> str:
+    out = []
+    for line in text.splitlines():
+        if QUOTE_START.match(line.strip()):
+            break
+        out.append(line)
+    return "\n".join(out).strip() or text.strip()
+
+
+def _thread_ids(msg) -> list[str]:
+    ids = []
+    for h in ("References", "In-Reply-To", "Message-ID"):
+        ids += MSGID_RE.findall(_hdr(msg.get(h)))
+    return list(dict.fromkeys(ids))[-10:]
+
+
+def op_thread(req) -> dict:
+    acc = _account(req["account"])
+    folder = req.get("folder") or "INBOX"
+    limit = max(2, min(int(req.get("limit") or 15), 30))
+    conn = _imap(acc)
+    found: dict[str, object] = {}
+    try:
+        _select(conn, folder)
+        if req.get("uid"):
+            got = _fetch(conn, [str(int(req["uid"]))], full=True)
+        else:
+            mid = req.get("message_id") or ""
+            typ, data = conn.uid("SEARCH", "HEADER", "Message-ID", _imap_str(mid))
+            got = _fetch(conn, (data[0] or b"").decode().split()[-1:], full=True) if typ == "OK" else []
+        if not got:
+            raise BridgeError("message not found; pass uid from mail_list/mail_search or the Message-ID")
+        base = got[0][1]
+        if "gmail" in acc["imap"]["host"]:
+            typ, data = conn.uid("FETCH", got[0][0], "(X-GM-THRID)")
+            thrid = re.search(rb"X-GM-THRID (\d+)", b" ".join(d if isinstance(d, bytes) else d[0] for d in data if d))
+            allmail = _special(conn, "\\All", ("[gmail]/all mail", "[gmail]/вся почта"))
+            if thrid and allmail:
+                _select(conn, allmail)
+                typ, data = conn.uid("SEARCH", "X-GM-THRID", thrid.group(1).decode())
+                uids = (data[0] or b"").decode().split()[-limit:]
+                for _u, m, _f in _fetch(conn, uids, full=True):
+                    found[_hdr(m.get("Message-ID")) or _u] = m
+        if not found:
+            ids = _thread_ids(base)
+            folders = [folder, "INBOX", _special(conn, "\\Sent", ("sent", "sent items", "sent messages",
+                                                                     "отправленные", "надіслані"))]
+            for f in dict.fromkeys(x for x in folders if x):
+                _select(conn, f)
+                uids: set[str] = set()
+                for mid in ids:
+                    for header in ("Message-ID", "In-Reply-To", "References"):
+                        typ, data = conn.uid("SEARCH", "HEADER", header, _imap_str(mid))
+                        if typ == "OK":
+                            uids.update((data[0] or b"").decode().split())
+                for _u, m, _f in _fetch(conn, sorted(uids, key=int)[-limit:], full=True):
+                    found[_hdr(m.get("Message-ID")) or f"{f}:{_u}"] = m
+    finally:
+        conn.logout()
+
+    def when(m):
+        try:
+            return parsedate_to_datetime(_hdr(m.get("Date"))).timestamp()
+        except Exception:
+            return 0
+    msgs = sorted(found.values(), key=when)[-limit:]
+    out = []
+    for m in msgs:
+        body = _strip_quotes(_body_text(m))
+        if _has_code(m):
+            body = _mask(body)
+        out.append({"date": _hdr(m.get("Date")), "from": _hdr(m.get("From")), "to": _hdr(m.get("To")),
+                    "subject": _hdr(m.get("Subject")), "message_id": _hdr(m.get("Message-ID")),
+                    "mine": acc["email"].lower() in _hdr(m.get("From")).lower(), "body": body[:2000]})
+    return {"messages": out, "count": len(out)}
 
 
 def op_code(req) -> dict:
@@ -925,7 +1009,8 @@ def _check_new(acc: dict) -> list[dict]:
                         or BULK_FROM.search(_hdr(msg.get("From"))))
             info = _summary(uid, msg, flags)
             out.append({"account": acc["id"], "uid": uid, "from": info["from"], "subject": info["subject"],
-                        "date": info["date"], "bulk": bulk, "may_contain_code": info["may_contain_code"]})
+                        "date": info["date"], "bulk": bulk, "may_contain_code": info["may_contain_code"],
+                        "is_reply": info["is_reply"]})
         return out
     finally:
         conn.logout()
@@ -1065,7 +1150,7 @@ def _poller() -> None:
 
 OPS = {
     "accounts": op_accounts, "folders": op_folders, "list": op_list, "search": op_search, "read": op_read,
-    "code": op_code, "mark": op_mark, "draft": op_draft, "events": op_events, "event_save": op_event_save,
+    "code": op_code, "thread": op_thread, "mark": op_mark, "draft": op_draft, "events": op_events, "event_save": op_event_save,
     "event_delete": op_event_delete, "contacts": op_contacts, "pending": op_pending,
     "login_link": op_login_link, "disconnect": op_disconnect, "notify": op_notify,
 }

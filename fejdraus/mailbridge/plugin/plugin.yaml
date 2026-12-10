@@ -17,6 +17,7 @@ provides_tools:
   - mail_list
   - mail_search
   - mail_read
+  - mail_thread
   - mail_mark
   - mail_draft
   - mail_get_code

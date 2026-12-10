@@ -253,14 +253,20 @@ SOLVER_MODEL = "MiniMax-M3.1-Flash"
 SOLVER_URL = "https://api.minimax.io/anthropic/v1/messages"
 SOLVER_STEPS = 6
 SOLVER_PROMPT = (
-    "You see a screenshot ({w}x{h} px) of a web page with a CAPTCHA or 'are you human' check. Decide the ONE next "
-    "step to pass it and answer with JSON only, no prose:\n"
-    '{{"action": "click", "points": [[x, y], ...]}} - click these points in order (a checkbox, image tiles, then '
-    "the Verify/Next button as a separate later step);\n"
-    '{{"action": "type", "point": [x, y], "text": "..."}} - click the text field at point and type the text;\n'
-    '{{"action": "wait"}} - the check is still loading;\n'
-    '{{"action": "give_up", "why": "..."}} - it cannot be solved from the picture (a slider, audio only, unreadable).\n'
-    "Coordinates are pixels of this screenshot. Click centres of elements. Previous steps: {history}"
+    "Describe the user interface in this {w}x{h} px screenshot of a web page. Report only what is visible, as JSON, "
+    "no prose:\n"
+    '{{"widget": "checkbox" | "pictures" | "ticked" | "text" | "slider" | "loading" | "none",\n'
+    ' "checkbox": [x, y] or null,\n'
+    ' "instruction": "the instruction text shown above the pictures, or null",\n'
+    ' "object": "the thing the instruction names, e.g. cars",\n'
+    ' "grid": "3x3" or "4x4" or null,\n'
+    ' "tiles": [{{"n": 1, "center": [x, y], "shows_object": true, "marked": false}}, ...],\n'
+    ' "text_field": [x, y] or null, "text_shown": "distorted text in the picture, or null",\n'
+    ' "button": {{"label": "...", "center": [x, y]}} or null}}\n'
+    "\"checkbox\": a small square to tick next to a label; \"pictures\": a grid of photos with an instruction; "
+    "\"ticked\": the square already shows a green tick; \"marked\": the tile already shows a blue tick mark. "
+    "Number tiles left to right, top to bottom, list every tile, and give centre pixel coordinates of this screenshot. "
+    "Previous steps: {history}"
 )
 
 
@@ -288,7 +294,7 @@ def _ask_solver(key: str, jpeg: bytes, w: int, h: int, history: list[str]) -> di
         reply = json.load(r)
     text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
     match = re.search(r"\{.*\}", text, re.S)
-    return json.loads(match.group(0)) if match else {"action": "give_up", "why": "no JSON in reply"}
+    return json.loads(match.group(0)) if match else {"widget": "none"}
 
 
 def _click(ws_url: str, x: float, y: float) -> None:
@@ -314,23 +320,37 @@ def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
         sx, sy = css.get("clientWidth", w) / w, css.get("clientHeight", h) / h
         if on_frame:
             on_frame()
-        act = _ask_solver(key, jpeg, w, h, history)
-        kind = act.get("action")
-        if kind == "give_up":
-            return False, f"the solver gave up: {act.get('why', '')}"[:300]
-        if kind == "click":
-            points = [p for p in act.get("points") or [] if isinstance(p, list) and len(p) == 2][:12]
-            for x, y in points:
-                _click(ws_url, float(x) * sx, float(y) * sy)
-                time.sleep(0.3)
-            history.append(f"clicked {points}")
-        elif kind == "type" and isinstance(act.get("point"), list):
-            x, y = act["point"][:2]
-            _click(ws_url, float(x) * sx, float(y) * sy)
-            _cdp_call(ws_url, "Input.insertText", {"text": str(act.get("text", ""))[:100]})
-            history.append(f"typed into {act['point']}")
-        else:
+        seen = _ask_solver(key, jpeg, w, h, history)
+        widget = seen.get("widget")
+        pt = lambda p: isinstance(p, list) and len(p) == 2
+        if widget == "checkbox" and pt(seen.get("checkbox")):
+            _click(ws_url, seen["checkbox"][0] * sx, seen["checkbox"][1] * sy)
+            history.append("ticked the checkbox")
+        elif widget == "pictures":
+            todo = [t["center"] for t in seen.get("tiles") or []
+                    if isinstance(t, dict) and t.get("shows_object") and not t.get("marked") and pt(t.get("center"))]
+            button = seen.get("button") or {}
+            if todo:
+                for x, y in todo[:16]:
+                    _click(ws_url, x * sx, y * sy)
+                    time.sleep(0.4)
+                history.append(f"marked {len(todo)} tile(s) with {seen.get('object')}")
+            elif pt(button.get("center")):
+                _click(ws_url, button["center"][0] * sx, button["center"][1] * sy)
+                history.append(f"pressed {button.get('label')}")
+            else:
+                return False, "no tiles and no button found"
+        elif widget == "text" and pt(seen.get("text_field")) and seen.get("text_shown"):
+            _click(ws_url, seen["text_field"][0] * sx, seen["text_field"][1] * sy)
+            _cdp_call(ws_url, "Input.insertText", {"text": str(seen["text_shown"])[:60]})
+            button = seen.get("button") or {}
+            if pt(button.get("center")):
+                _click(ws_url, button["center"][0] * sx, button["center"][1] * sy)
+            history.append("typed the shown text")
+        elif widget in ("loading", "ticked"):
             history.append("waited")
+        else:
+            return False, f"cannot handle this widget ({widget})"
         time.sleep(2.5)
     page = _page(cdp)
     gone = not _cdp_call(page["webSocketDebuggerUrl"], "Runtime.evaluate", {"expression": CAPTCHA_JS, "returnByValue": True}).get("result", {}).get("value")

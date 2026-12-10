@@ -129,6 +129,151 @@ def _captcha_try(args: dict) -> str:
             "next attempt.")
 
 
+GRANT_S = 120
+BROWSER_ACTS = frozenset({"browser_exec", "browser_cdp"})
+CARD_TOOLS = frozenset({"browser_exec", "browser_cdp", "browser_dialog", "browser_vault"})
+CARD_EVERY_S = 3.0
+CAPTCHA_JS = (
+    "(()=>{const v=e=>{const r=e.getBoundingClientRect();return r.width>20&&r.height>20};"
+    "const q=s=>[...document.querySelectorAll(s)].some(v);"
+    "if(/^just a moment/i.test(document.title))return 1;"
+    "return q('iframe[src*=\"recaptcha/api2/anchor\"]:not([src*=\"size=invisible\"]),iframe[src*=\"recaptcha/api2/bframe\"],"
+    "iframe[src*=\"hcaptcha.com\"],iframe[src*=\"challenges.cloudflare.com\"]')?1:0})()"
+)
+_cards: dict[str, dict] = {}
+
+
+def _http_json(url: str):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=3) as r:
+        return json.load(r)
+
+
+def _page(cdp: str) -> dict:
+    from urllib.parse import urlparse
+    port = urlparse(cdp).port
+    return next((t for t in _http_json(f"http://127.0.0.1:{port}/json/list")
+                 if t.get("type") == "page" and t.get("webSocketDebuggerUrl")), {})
+
+
+def _cdp_call(page_ws: str, method: str, params: dict) -> dict:
+    from websockets.sync.client import connect
+    with connect(page_ws, open_timeout=3, close_timeout=1, max_size=None, proxy=None) as ws:
+        ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            msg = json.loads(ws.recv(timeout=max(0.1, deadline - time.time())))
+            if msg.get("id") == 1:
+                return msg.get("result") or {}
+    return {}
+
+
+def _granted(host: str) -> bool:
+    from hermes_constants import hermes_home_key
+    return any(time.time() - t < GRANT_S for t in _tries.get((hermes_home_key(), host), []))
+
+
+def _guard(tool_name: str = "", task_id: str = "", **_kw):
+    if tool_name not in BROWSER_ACTS:
+        return None
+    try:
+        from bots.desktop import lease
+        if lease.human_holds():
+            return None
+        cdp = _cdp_url(task_id or None)
+        if not cdp.startswith("ws://127.0.0.1:"):
+            return None
+        page = _page(cdp)
+        if not page:
+            return None
+        found = _cdp_call(page["webSocketDebuggerUrl"], "Runtime.evaluate",
+                          {"expression": CAPTCHA_JS, "returnByValue": True}).get("result", {}).get("value")
+        if not found:
+            return None
+        from urllib.parse import urlparse
+        host = urlparse(page.get("url", "")).hostname or "?"
+        if _granted(host):
+            return None
+        return {"action": "block", "message": (
+            f"A CAPTCHA is on {host}. Browser actions there are paused: call captcha_try with the page URL first "
+            "and follow its answer (it may tell you to call screen_ask_owner).")}
+    except Exception:
+        logger.debug("screen_link: captcha guard skipped", exc_info=True)
+        return None
+
+
+def _multipart(fields: dict, photo: bytes) -> tuple[bytes, str]:
+    boundary = secrets.token_hex(16)
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items()]
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="page.jpg"\r\n'
+                 "Content-Type: image/jpeg\r\n\r\n".encode() + photo + b"\r\n")
+    return b"".join(parts) + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+
+def _tg(bot_token: str, method: str, fields: dict, photo: bytes) -> dict:
+    body, ctype = _multipart(fields, photo)
+    req = urllib.request.Request(f"https://api.telegram.org/bot{bot_token}/{method}", data=body,
+                                 headers={"Content-Type": ctype})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def _card_update(key: str, cdp: str, bot_token: str, chat: int) -> None:
+    import base64
+    card = _cards.setdefault(key, {"lock": __import__("threading").Lock(), "msg": None, "at": 0.0})
+    if not card["lock"].acquire(blocking=False):
+        return
+    try:
+        page = _page(cdp)
+        if not page:
+            return
+        shot = _cdp_call(page["webSocketDebuggerUrl"], "Page.captureScreenshot", {"format": "jpeg", "quality": 55})
+        if not shot.get("data"):
+            return
+        photo = base64.b64decode(shot["data"])
+        from urllib.parse import urlparse
+        caption = f"🌐 {urlparse(page.get('url', '')).hostname or ''} — {page.get('title', '')}"[:200]
+        if card["msg"] is None:
+            sent = _tg(bot_token, "sendPhoto", {"chat_id": chat, "caption": caption, "disable_notification": "true"}, photo)
+            card["msg"] = sent.get("result", {}).get("message_id")
+        else:
+            media = json.dumps({"type": "photo", "media": "attach://photo", "caption": caption})
+            _tg(bot_token, "editMessageMedia", {"chat_id": chat, "message_id": card["msg"], "media": media}, photo)
+        card["at"] = time.time()
+    except Exception:
+        logger.debug("screen_link: live card update failed", exc_info=True)
+    finally:
+        card["lock"].release()
+
+
+def _card_hook(tool_name: str = "", task_id: str = "", turn_id: str = "", **_kw):
+    if tool_name not in CARD_TOOLS:
+        return None
+    try:
+        from hermes_cli.config import load_config_readonly
+        if ((load_config_readonly().get("plugins") or {}).get("screen_link") or {}).get("live_card") is False:
+            return None
+        from bots.desktop import lease
+        if lease.human_holds():
+            return None
+        key = turn_id or task_id or "default"
+        card = _cards.get(key)
+        if card and time.time() - card["at"] < CARD_EVERY_S:
+            return None
+        cdp = _cdp_url(task_id or None)
+        if not cdp.startswith("ws://127.0.0.1:"):
+            return None
+        bot_token, chat = _owner_bot()
+        import threading
+        threading.Thread(target=_card_update, args=(key, cdp, bot_token, chat), daemon=True).start()
+        if len(_cards) > 200:
+            for old in sorted(_cards, key=lambda k: _cards[k]["at"])[:100]:
+                _cards.pop(old, None)
+    except Exception:
+        logger.debug("screen_link: live card skipped", exc_info=True)
+    return None
+
+
 def _wrap(fn, name: str):
     def handler(args: dict, **kw) -> str:
         try:
@@ -177,3 +322,5 @@ def register(ctx) -> None:
     ctx.register_tool(name=TRY_SCHEMA["name"], toolset="screen_link", schema=TRY_SCHEMA,
                       handler=_wrap(lambda a, kw: _captcha_try(a), "captcha_try"), emoji="🧩",
                       default_platforms=("telegram",))
+    ctx.register_hook("pre_tool_call", _guard)
+    ctx.register_hook("post_tool_call", _card_hook)

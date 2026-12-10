@@ -112,6 +112,7 @@ def _captcha_settings() -> tuple[bool, int]:
 BROWSER_ACTS = frozenset({"browser_exec", "browser_cdp"})
 CARD_TOOLS = frozenset({"browser_exec", "browser_cdp", "browser_dialog", "browser_vault"})
 CARD_EVERY_S = 3.0
+CARD_NEW_AFTER_S = 600
 CAPTCHA_JS = (
     "(()=>{const v=e=>{const r=e.getBoundingClientRect();return r.width>20&&r.height>20};"
     "const q=s=>[...document.querySelectorAll(s)].some(v);"
@@ -205,6 +206,8 @@ def _card_update(key: str, cdp: str, bot_token: str, chat: int) -> None:
         if not shot.get("data"):
             return
         photo = base64.b64decode(shot["data"])
+        if time.time() - card["at"] > CARD_NEW_AFTER_S:
+            card["msg"] = None
         from urllib.parse import urlparse
         caption = f"🌐 {urlparse(page.get('url', '')).hostname or ''} — {page.get('title', '')}"[:200]
         if card["msg"] is None:
@@ -230,7 +233,8 @@ def _card_hook(tool_name: str = "", task_id: str = "", turn_id: str = "", **_kw)
         from bots.desktop import lease
         if lease.human_holds():
             return None
-        key = turn_id or task_id or "default"
+        from hermes_constants import hermes_home_key
+        key = hermes_home_key()
         card = _cards.get(key)
         if card and time.time() - card["at"] < CARD_EVERY_S:
             return None
@@ -240,9 +244,6 @@ def _card_hook(tool_name: str = "", task_id: str = "", turn_id: str = "", **_kw)
         bot_token, chat = _owner_bot()
         import threading
         threading.Thread(target=_card_update, args=(key, cdp, bot_token, chat), daemon=True).start()
-        if len(_cards) > 200:
-            for old in sorted(_cards, key=lambda k: _cards[k]["at"])[:100]:
-                _cards.pop(old, None)
     except Exception:
         logger.debug("screen_link: live card skipped", exc_info=True)
     return None
@@ -355,7 +356,7 @@ def _captcha_solve(args: dict, kw: dict) -> str:
         return f"Already tried {limit} times on {host} in the last 30 minutes. Call screen_ask_owner now."
     _tries[key] = recent + [now]
     bot_token, chat = _owner_bot()
-    card_key = kw.get("turn_id") or kw.get("task_id") or "default"
+    card_key = hermes_home_key()
     ok, detail = _solve(cdp, _solver_key(), on_frame=lambda: _card_update(card_key, cdp, bot_token, chat))
     if ok:
         return f"The CAPTCHA on {host} is passed ({detail}). Look at the page and continue your task."

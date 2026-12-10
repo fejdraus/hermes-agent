@@ -136,11 +136,14 @@ def _card(pending: dict) -> str:
         if ev.get("description"):
             lines.append(_e(_cut(ev["description"], 1000)))
         return "\n".join(lines)
+    if kind == "folder_mode":
+        return (f"🔓 <b>Открыть боту скрытую папку</b> «{_e(pending['folder'])}» ({_e(pending['account'])})?\n"
+                f"Новый режим: {FOLDER_RU.get(pending['mode'], pending['mode'])}")
     return f"🗑 <b>Удалить встречу</b> «{_e(pending.get('summary') or pending.get('href'))}» из «{_e(pending['calendar'])}»"
 
 
 ACTION_LABELS = {"send": ("✅ Отправить", "✖️ Не отправлять"), "event_save": ("✅ Сохранить", "✖️ Отмена"),
-                 "event_delete": ("🗑 Удалить", "✖️ Оставить")}
+                 "event_delete": ("🗑 Удалить", "✖️ Оставить"), "folder_mode": ("🔓 Открыть", "✖️ Оставить скрытой")}
 
 
 def _ask(pending: dict) -> str:
@@ -186,8 +189,22 @@ def t_notify(a):
     return f"{res['account']}: new-mail notices {res['mode']}{when}"
 
 
+FOLDER_RU = {"watch": "следить", "read": "по просьбе", "hidden": "скрыта"}
+
+
 def t_folders(a):
-    return "\n".join(f["name"] for f in _call("folders", account=a["account"]))
+    res = _call("folders", account=a["account"])
+    rows = [f"{f['name']} — {f['mode']}" for f in res["folders"]]
+    if res["hidden_count"]:
+        rows.append(f"({res['hidden_count']} folder(s) hidden by the owner, not available to you)")
+    return "\n".join(rows)
+
+
+def t_folder_mode(a):
+    res = _call("folder_mode", account=a["account"], folder=a["folder"], mode=a["mode"])
+    if "pending" in res:
+        return _ask(res["pending"])
+    return f"{res['account']}/{res['folder']}: {res['mode']}"
 
 
 def t_list(a):
@@ -326,7 +343,14 @@ TOOLS = [
              {"account": _ACC, "mode": {"type": "string", "enum": ["instant", "schedule", "off"]},
               "times": {"type": "array", "items": {"type": "string"}, "description": "HH:MM Kyiv time, for schedule."}},
              ["account"]), t_notify, "🔔"),
-    (_schema("mail_folders", "Folders of a mailbox.", {"account": _ACC}, ["account"]), t_folders, "📁"),
+    (_schema("mail_folders", "Folders of a mailbox with their mode (watch, read, hidden); hidden ones are not listed.", {"account": _ACC}, ["account"]), t_folders, "📁"),
+    (_schema("mail_folder_mode", "Set how a folder is treated: watch (you read it and hear about new mail), read "
+             "(you read it only when asked) or hidden (you cannot see it at all). Hiding or quieting a folder takes "
+             "effect at once; un-hiding a hidden folder becomes a card the owner must confirm. Only on his word.",
+             {"account": _ACC, "folder": {"type": "string", "description": "Exact folder name from mail_folders or "
+                                          "from the owner."},
+              "mode": {"type": "string", "enum": ["watch", "read", "hidden"]}},
+             ["account", "folder", "mode"]), t_folder_mode, "📁"),
     (_schema("mail_list", "Newest messages in a folder, newest first, without marking them read.",
              {"account": _ACC, "folder": _FOLDER, "limit": {"type": "integer", "default": 20},
               "unread_only": {"type": "boolean", "default": False}}, ["account"]), t_list, "📬"),
@@ -402,7 +426,8 @@ async def _on_tap(update, _context) -> None:
         try:
             res = await asyncio.to_thread(_call, "pending", 120, id=rid, decision=decision)
             done = {"sent": "✅ Отправлено", "saved": "✅ Сохранено", "deleted": "✅ Удалено",
-                    "draft deleted": "✖️ Не отправлено, черновик удалён", "cancelled": "✖️ Отменено"}
+                    "draft deleted": "✖️ Не отправлено, черновик удалён", "cancelled": "✖️ Отменено",
+                    "applied": "✅ Папка открыта"}
             note = done.get(res["result"], res["result"])
         except BridgeError as exc:
             note = f"⚠️ Не получилось: {_e(exc)}"
@@ -434,7 +459,7 @@ def _announce(mails: list[dict]) -> None:
     personal = [m for m in mails if not m["bulk"]]
     if not personal:
         return
-    rows = "\n".join(f"- account {m['account']}, uid {m['uid']}: {m['from']} | {m['subject']}"
+    rows = "\n".join(f"- account {m['account']}, folder {m.get('folder', 'INBOX')}, uid {m['uid']}: {m['from']} | {m['subject']}"
                      + (" | reply in a thread" if m.get("is_reply") else "")
                      + (" | may contain a login code" if m.get("may_contain_code") else "") for m in personal)
     skipped = len(mails) - len(personal)

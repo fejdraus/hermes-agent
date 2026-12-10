@@ -14,6 +14,7 @@ provides_tools:
   - mail_connect
   - mail_notify
   - mail_folders
+  - mail_folder_mode
   - mail_list
   - mail_search
   - mail_read

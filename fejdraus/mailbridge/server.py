@@ -205,6 +205,7 @@ def _imap(acc: dict) -> imaplib.IMAP4_SSL:
     except imaplib.IMAP4.error as exc:
         conn.shutdown()
         raise BridgeError(f"IMAP sign-in failed for {acc['id']}: {exc}") from None
+    conn.mb_acc = acc
     return conn
 
 
@@ -289,7 +290,85 @@ def _special(conn, flag: str, names: tuple[str, ...]) -> str | None:
     return None
 
 
+FOLDER_MODES = ("watch", "read", "hidden")
+
+
+def _gmail(acc: dict) -> bool:
+    return "gmail" in acc["imap"]["host"]
+
+
+def _norm(name: str) -> str:
+    return "INBOX" if name.upper() in ("INBOX", "\\INBOX") else name
+
+
+def _policy(acc_id: str) -> dict:
+    return _state().get("folders", {}).get(acc_id, {})
+
+
+def _under(name: str, parent: str) -> bool:
+    name, parent = _norm(name), _norm(parent)
+    return name == parent or name.startswith(parent + "/") or name.startswith(parent + ".")
+
+
+def _mode(acc_id: str, folder: str) -> str:
+    folder = _norm(folder)
+    policy = _policy(acc_id)
+    best = None
+    for name, mode in policy.items():
+        if _under(folder, name) and (best is None or len(name) > len(best)):
+            best = name
+    if best is not None and policy[best] == "hidden":
+        return "hidden"
+    if any(m == "hidden" and _under(folder, n) for n, m in policy.items()):
+        return "hidden"
+    if best is not None:
+        return policy[best]
+    return "watch" if folder == "INBOX" else "read"
+
+
+def _hidden(acc_id: str, folder: str) -> bool:
+    return _mode(acc_id, folder) == "hidden"
+
+
+def _watched(acc_id: str) -> list[str]:
+    folders = [n for n, m in _policy(acc_id).items() if m == "watch"]
+    if _mode(acc_id, "INBOX") == "watch" and "INBOX" not in folders:
+        folders.insert(0, "INBOX")
+    return folders
+
+
+def _labels(conn, uids: list[str]) -> dict[str, list[str]]:
+    if not uids:
+        return {}
+    typ, data = conn.uid("FETCH", ",".join(uids), "(X-GM-LABELS)")
+    out = {}
+    for item in data or []:
+        raw = item if isinstance(item, bytes) else item[0]
+        text = raw.decode(errors="replace")
+        uid = re.search(r"UID (\d+)", text)
+        m = re.search(r'X-GM-LABELS \(((?:[^()"]|"(?:[^"\\]|\\.)*")*)\)', text)
+        if not uid:
+            continue
+        labels = []
+        for quoted, bare in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', m.group(1) if m else ""):
+            label = quoted.replace('\\"', '"').replace("\\\\", "\\") if quoted else bare
+            labels.append(_norm(_decode_utf7(label)))
+        out[uid.group(1)] = labels
+    return out
+
+
+def _drop_hidden(conn, uids: list[str]) -> list[str]:
+    acc = getattr(conn, "mb_acc", None)
+    if not acc or not _gmail(acc) or not uids or not any(m == "hidden" for m in _policy(acc["id"]).values()):
+        return uids
+    labels = _labels(conn, uids)
+    return [u for u in uids if not any(_hidden(acc["id"], lb) for lb in labels.get(u, []))]
+
+
 def _select(conn, folder: str, readonly: bool = True) -> None:
+    acc = getattr(conn, "mb_acc", None)
+    if acc and _hidden(acc["id"], folder):
+        raise BridgeError(f"folder {folder!r} is not available")
     typ, data = conn.select(_quote(_encode_utf7(folder)), readonly=readonly)
     if typ != "OK":
         raise BridgeError(f"no folder {folder!r}: {data[0].decode(errors='replace') if data else ''}")
@@ -354,6 +433,7 @@ def _body_text(msg) -> str:
 
 
 def _fetch(conn, uids: list[str], full: bool) -> list[tuple[str, object, str]]:
+    uids = _drop_hidden(conn, uids)
     if not uids:
         return []
     what = "(UID FLAGS BODY.PEEK[])" if full else "(UID FLAGS BODY.PEEK[]<0.40000>)"
@@ -412,13 +492,45 @@ def op_accounts(_req) -> list[dict]:
     return out
 
 
-def op_folders(req) -> list[dict]:
+def op_folders(req) -> dict:
     acc = _account(req["account"])
     conn = _imap(acc)
     try:
-        return _folders(conn)
+        folders = _folders(conn)
     finally:
         conn.logout()
+    visible = [{"name": f["name"], "mode": _mode(acc["id"], f["name"])} for f in folders
+               if "\\Noselect" not in f["flags"] and not _hidden(acc["id"], f["name"])]
+    return {"folders": visible, "hidden_count": len(folders) - len(visible)}
+
+
+def _apply_folder_mode(acc_id: str, folder: str, mode: str) -> None:
+    def put(st):
+        st.setdefault("folders", {}).setdefault(acc_id, {})[_norm(folder)] = mode
+    _update_state(put)
+
+
+def op_folder_mode(req) -> dict:
+    acc = _account(req["account"])
+    folder, mode = _norm(req["folder"]), req["mode"]
+    if mode not in FOLDER_MODES:
+        raise BridgeError("mode must be watch, read or hidden")
+    conn = _imap(acc)
+    try:
+        names = [_norm(f["name"]) for f in _folders(conn)]
+    finally:
+        conn.logout()
+    if folder not in names:
+        raise BridgeError(f"no folder {folder!r} in {acc['id']}")
+    if _hidden(acc["id"], folder) and mode != "hidden":
+        return {"pending": _new_pending("folder_mode", {"account": acc["id"], "folder": folder, "mode": mode})}
+    _apply_folder_mode(acc["id"], folder, mode)
+    return {"account": acc["id"], "folder": folder, "mode": mode}
+
+
+def _do_folder_mode(payload: dict) -> str:
+    _apply_folder_mode(payload["account"], payload["folder"], payload["mode"])
+    return "applied"
 
 
 def op_list(req) -> list[dict]:
@@ -527,7 +639,7 @@ def op_thread(req) -> dict:
             ids = _thread_ids(base)
             folders = [folder, "INBOX", _special(conn, "\\Sent", ("sent", "sent items", "sent messages",
                                                                      "отправленные", "надіслані"))]
-            for f in dict.fromkeys(x for x in folders if x):
+            for f in dict.fromkeys(x for x in folders if x and not _hidden(acc["id"], x)):
                 _select(conn, f)
                 uids: set[str] = set()
                 for mid in ids:
@@ -943,7 +1055,8 @@ def op_pending(req) -> dict:
     kind, payload = taken["kind"], taken["payload"]
     if decision != "approve":
         return {"kind": kind, "result": _do_drop_draft(payload) if kind == "send" else "cancelled"}
-    runner = {"send": _do_send, "event_save": _do_event_save, "event_delete": _do_event_delete}[kind]
+    runner = {"send": _do_send, "event_save": _do_event_save, "event_delete": _do_event_delete,
+              "folder_mode": _do_folder_mode}[kind]
     try:
         return {"kind": kind, "result": runner(payload)}
     except Exception:
@@ -988,32 +1101,49 @@ def op_disconnect(req) -> str:
 
 def _check_new(acc: dict) -> list[dict]:
     conn = _imap(acc)
+    out = []
     try:
-        typ, data = conn.status("INBOX", "(UIDNEXT UIDVALIDITY)")
-        text = data[0].decode()
-        uidnext = int(re.search(r"UIDNEXT (\d+)", text).group(1))
-        validity = re.search(r"UIDVALIDITY (\d+)", text).group(1)
-        seen = _state().get("uidnext", {}).get(acc["id"])
-        _update_state(lambda st: st.setdefault("uidnext", {}).__setitem__(acc["id"], [validity, uidnext]))
-        if not seen or seen[0] != validity or uidnext <= seen[1]:
-            return []
-        _select(conn, "INBOX")
-        typ, data = conn.uid("SEARCH", f"UID {seen[1]}:*")
-        uids = [u for u in (data[0] or b"").decode().split() if int(u) >= seen[1]][-20:]
-        out = []
-        for uid, msg, flags in _fetch(conn, uids, full=False):
-            if "\\Seen" in flags:
-                continue
-            bulk = bool(msg.get("List-Unsubscribe") or msg.get("List-Id")
-                        or _hdr(msg.get("Precedence")).lower() in ("bulk", "list", "junk")
-                        or BULK_FROM.search(_hdr(msg.get("From"))))
-            info = _summary(uid, msg, flags)
-            out.append({"account": acc["id"], "uid": uid, "from": info["from"], "subject": info["subject"],
-                        "date": info["date"], "bulk": bulk, "may_contain_code": info["may_contain_code"],
-                        "is_reply": info["is_reply"]})
+        for folder in _watched(acc["id"]):
+            try:
+                out += _check_folder(acc, conn, folder)
+            except Exception as exc:
+                log.warning("check %s/%s: %s", acc["id"], folder, exc)
         return out
     finally:
         conn.logout()
+
+
+def _check_folder(acc: dict, conn, folder: str) -> list[dict]:
+    key = f"{acc['id']}|{folder}"
+    typ, data = conn.status(_quote(_encode_utf7(folder)), "(UIDNEXT UIDVALIDITY)")
+    if typ != "OK":
+        return []
+    text = data[0].decode()
+    uidnext = int(re.search(r"UIDNEXT (\d+)", text).group(1))
+    validity = re.search(r"UIDVALIDITY (\d+)", text).group(1)
+    seen = _state().get("uidnext", {}).get(key)
+    _update_state(lambda st: st.setdefault("uidnext", {}).__setitem__(key, [validity, uidnext]))
+    if not seen or seen[0] != validity or uidnext <= seen[1]:
+        return []
+    _select(conn, folder)
+    typ, data = conn.uid("SEARCH", f"UID {seen[1]}:*")
+    uids = [u for u in (data[0] or b"").decode().split() if int(u) >= seen[1]][-20:]
+    if _gmail(acc) and uids:
+        quiet = {n for n, m in _policy(acc["id"]).items() if m != "watch" and n != "INBOX"}
+        labels = _labels(conn, uids)
+        uids = [u for u in uids if not any(_under(lb, q) for lb in labels.get(u, []) for q in quiet)]
+    out = []
+    for uid, msg, flags in _fetch(conn, uids, full=False):
+        if "\\Seen" in flags:
+            continue
+        bulk = bool(msg.get("List-Unsubscribe") or msg.get("List-Id")
+                    or _hdr(msg.get("Precedence")).lower() in ("bulk", "list", "junk")
+                    or BULK_FROM.search(_hdr(msg.get("From"))))
+        info = _summary(uid, msg, flags)
+        out.append({"account": acc["id"], "folder": folder, "uid": uid, "from": info["from"],
+                    "subject": info["subject"], "date": info["date"], "bulk": bulk,
+                    "may_contain_code": info["may_contain_code"], "is_reply": info["is_reply"]})
+    return out
 
 
 def _broadcast(event: dict) -> None:
@@ -1074,12 +1204,12 @@ def _report(acc: dict) -> None:
 
 
 def _idle(acc: dict) -> None:
-    while _connected(acc) and _notify(acc["id"])["mode"] == "instant":
+    while _connected(acc) and _notify(acc["id"])["mode"] == "instant" and _watched(acc["id"]):
         conn = None
         try:
             _report(acc)
             conn = _imap(acc)
-            _select(conn, "INBOX")
+            _select(conn, _watched(acc["id"])[0])
             tag = conn._new_tag()
             conn.send(tag + b" IDLE\r\n")
             if not conn.readline().startswith(b"+"):
@@ -1135,6 +1265,8 @@ def _poller() -> None:
             settings = _notify(acc["id"])
             try:
                 if settings["mode"] == "instant":
+                    if len(_watched(acc["id"])) > 1:
+                        _report(acc)
                     with _lock:
                         alive = acc["id"] in _idlers and _idlers[acc["id"]].is_alive()
                         if not alive:
@@ -1150,7 +1282,7 @@ def _poller() -> None:
 
 OPS = {
     "accounts": op_accounts, "folders": op_folders, "list": op_list, "search": op_search, "read": op_read,
-    "code": op_code, "thread": op_thread, "mark": op_mark, "draft": op_draft, "events": op_events, "event_save": op_event_save,
+    "code": op_code, "thread": op_thread, "folder_mode": op_folder_mode, "mark": op_mark, "draft": op_draft, "events": op_events, "event_save": op_event_save,
     "event_delete": op_event_delete, "contacts": op_contacts, "pending": op_pending,
     "login_link": op_login_link, "disconnect": op_disconnect, "notify": op_notify,
 }
@@ -1196,7 +1328,8 @@ body{{font:16px/1.45 system-ui,sans-serif;max-width:34rem;margin:2rem auto;paddi
 input,button,a.btn{{font:inherit;width:100%;box-sizing:border-box;padding:.7rem;margin:.4rem 0;border-radius:.5rem}}
 input{{border:1px solid #aaa}}button,a.btn{{background:#2a6df4;color:#fff;border:0;display:block;text-align:center;text-decoration:none}}
 fieldset{{border:1px solid #ccc;border-radius:.5rem;margin:.8rem 0}}.opt{{display:block;margin:.3rem 0}}
-.opt input{{width:auto;margin:0 .4rem 0 0}}.err{{color:#b00020}}.ok{{color:#0a7d2c}}small{{color:#666}}</style></head><body>{body}</body></html>"""
+.opt input{{width:auto;margin:0 .4rem 0 0}}table{{width:100%;border-collapse:collapse}}
+td{{padding:.3rem 0;border-bottom:1px solid #eee}}select{{font:inherit;padding:.3rem}}.err{{color:#b00020}}.ok{{color:#0a7d2c}}small{{color:#666}}</style></head><body>{body}</body></html>"""
 
 
 def _page(body: str) -> bytes:
@@ -1267,7 +1400,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self._send(410, _page("<p>Ссылка недействительна или устарела. Попросите бота прислать новую.</p>"))
             return
         _key, entry = found
-        self._send(200, self._form(_account(entry["account"]), entry))
+        acc = _account(entry["account"])
+        self._send(200, self._folders_form(acc, entry) if entry.get("connected") else self._form(acc, entry))
 
     def do_POST(self):
         found = self._entry()
@@ -1281,8 +1415,17 @@ class WebHandler(BaseHTTPRequestHandler):
             return
         key, entry = found
         acc = _account(entry["account"])
-        length = min(int(self.headers.get("Content-Length") or 0), 8192)
+        length = min(int(self.headers.get("Content-Length") or 0), 65536)
         form = urllib.parse.parse_qs(self.rfile.read(length).decode(errors="replace"))
+        if entry.get("connected"):
+            for i, name in enumerate(entry.get("folders") or []):
+                mode = (form.get(f"f{i}") or [""])[0]
+                if mode in FOLDER_MODES and mode != _mode(acc["id"], name):
+                    _apply_folder_mode(acc["id"], name, mode)
+            with _lock:
+                _links.pop(key, None)
+            self._send(200, _page(f'<p class="ok">Сохранено. {html.escape(acc["email"])} подключён, страницу можно закрыть.</p>'))
+            return
         try:
             mode = (form.get("mode") or ["instant"])[0]
             times = re.split(r"[\s,;]+", (form.get("times") or [""])[0].strip()) if mode == "schedule" else []
@@ -1304,12 +1447,37 @@ class WebHandler(BaseHTTPRequestHandler):
             self._send(400, self._form(acc, entry, str(exc)))
             return
         with _lock:
-            _links.pop(key, None)
-        _update_state(lambda st: st.setdefault("uidnext", {}).pop(acc["id"], None))
+            entry["connected"] = True
+            entry["exp"] = time.time() + LINK_TTL_S
+        _update_state(lambda st: st.__setitem__("uidnext", {k: v for k, v in st.get("uidnext", {}).items()
+                                                             if not k.startswith(acc["id"] + "|")}))
         settings = _set_notify(acc["id"], mode, [t for t in times if t])
         threading.Thread(target=lambda: _check_new(acc), daemon=True).start()
         _broadcast({"type": "connected", "account": acc["id"], "email": acc["email"], **settings})
-        self._send(200, _page(f'<p class="ok">Готово: {html.escape(acc["email"])} подключён. Страницу можно закрыть.</p>'))
+        self._send(200, self._folders_form(acc, entry))
+
+    def _folders_form(self, acc: dict, entry: dict) -> bytes:
+        try:
+            conn = _imap(acc)
+            try:
+                names = [f["name"] for f in _folders(conn) if "\\Noselect" not in f["flags"]]
+            finally:
+                conn.logout()
+        except Exception:
+            names = []
+        entry["folders"] = names
+        labels = {"watch": "Следить", "read": "По просьбе", "hidden": "Скрыта"}
+        rows = []
+        for i, name in enumerate(names):
+            cur = _mode(acc["id"], name)
+            opts = "".join(f'<option value="{m}"{" selected" if m == cur else ""}>{labels[m]}</option>' for m in FOLDER_MODES)
+            rows.append(f'<tr><td>{html.escape(name)}</td><td><select name="f{i}">{opts}</select></td></tr>')
+        return _page(f'<p class="ok">Готово: {html.escape(acc["email"])} подключён.</p>'
+                     '<h3>Какие папки читает бот</h3><p><small><b>Следить</b> — читает и сообщает о новых письмах. '
+                     '<b>По просьбе</b> — читает, только когда вы попросите. <b>Скрыта</b> — бот её не видит вообще. '
+                     'Изменить потом можно в чате с ботом; открыть скрытую папку — только с вашего подтверждения.</small></p>'
+                     '<form method="post"><input type="hidden" name="step" value="folders"><table>' + "".join(rows) +
+                     '</table><button>Сохранить</button></form>')
 
     def _verify(self, acc: dict) -> None:
         conn = _imap(acc)

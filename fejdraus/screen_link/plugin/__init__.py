@@ -521,6 +521,81 @@ def _geetest_slide(ws_url: str) -> str:
     return f"slid the GeeTest piece {dx:.0f}px"
 
 
+GEETEST_CLICK_JS = (
+    "(()=>{const q=s=>document.querySelector(s);const bg=q('.geetest_bg'),ok=q('.geetest_submit'),tips=q('.geetest_ques_tips');"
+    "if(!bg||!ok||!tips||q('.geetest_slice_bg'))return null;const b=bg.getBoundingClientRect();if(!b.width)return null;"
+    "const u=(getComputedStyle(bg).backgroundImage.match(/url\\(\"?([^\")]+)/)||[])[1];const o=ok.getBoundingClientRect();"
+    "return {bg:u,bgr:[b.x,b.y,b.width,b.height],ok:[o.x+o.width/2,o.y+o.height/2],"
+    "icons:[...tips.querySelectorAll('img')].map(i=>i.src),text:tips.textContent.trim()}})()"
+)
+CLICK_PROMPT_ICONS = (
+    "Image 1 shows {n} small symbols, numbered 1 to {n} from left to right. Image 2 is a {w}x{h} px picture with "
+    "drawings of these symbols on it, possibly rotated, recoloured or textured, among other shapes. For each symbol "
+    "of image 1, find the same symbol in image 2. Answer JSON only: {{\"points\": [[x, y], ...]}} - the centre "
+    "pixel in image 2 of symbol 1, then symbol 2, and so on."
+)
+CLICK_PROMPT_TEXT = (
+    "This is a {w}x{h} px picture with characters drawn on it. Find these characters: {text}. Answer JSON only: "
+    "{{\"points\": [[x, y], ...]}} - the centre pixel of each character in that order."
+)
+
+
+def _ask_points(key: str, images: list[bytes], prompt: str) -> list:
+    import base64
+    import re
+    content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(i).decode()}}
+               for i in images] + [{"type": "text", "text": prompt}]
+    body = {"model": SOLVER_MODEL, "max_tokens": 4000, "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"}, "messages": [{"role": "user", "content": content}]}
+    req = urllib.request.Request(SOLVER_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        reply = json.load(r)
+    text = "".join(b.get("text", "") for b in reply.get("content", []) if b.get("type") == "text")
+    match = re.search(r"\{.*\}", text, re.S)
+    points = (json.loads(match.group(0)) if match else {}).get("points") or []
+    return [p for p in points if isinstance(p, list) and len(p) == 2]
+
+
+def _geetest_click(ws_url: str, key: str) -> str:
+    import io
+    import random
+    from PIL import Image
+    info = _js(ws_url, GEETEST_CLICK_JS)
+    if not info or not info.get("bg") or not (info.get("icons") or info.get("text")):
+        return ""
+    opener = urllib.request.build_opener()
+    opener.addheaders = [("User-Agent", "Mozilla/5.0")]
+    bg = Image.open(io.BytesIO(opener.open(info["bg"], timeout=15).read())).convert("RGB")
+    w, h = bg.size
+    out = io.BytesIO()
+    bg.save(out, "PNG")
+    if info.get("icons"):
+        icons = [Image.open(io.BytesIO(opener.open(u, timeout=15).read())).convert("RGBA") for u in info["icons"]]
+        size = 96
+        strip = Image.new("RGB", (size * len(icons) + 16 * (len(icons) + 1), size + 32), "white")
+        for i, icon in enumerate(icons):
+            icon = icon.resize((size, size))
+            strip.paste(icon, (16 + i * (size + 16), 16), icon)
+        sbuf = io.BytesIO()
+        strip.save(sbuf, "PNG")
+        images, n = [sbuf.getvalue(), out.getvalue()], len(icons)
+        prompt = CLICK_PROMPT_ICONS.format(n=n, w=w, h=h)
+    else:
+        text = info["text"].replace("Select in this order", "").replace("请依次点击", "").strip()
+        images, n = [out.getvalue()], len(text.replace(" ", ""))
+        prompt = CLICK_PROMPT_TEXT.format(w=w, h=h, text=" ".join(text.replace(" ", "")))
+    points = _ask_points(key, images, prompt)[:n]
+    if len(points) < n:
+        return f"found {len(points)} of {n} symbols"
+    bx, by, bw, bh = info["bgr"]
+    for x, y in points:
+        _click(ws_url, bx + x * bw / w + random.uniform(-2, 2), by + y * bh / h + random.uniform(-2, 2))
+        time.sleep(random.uniform(0.4, 0.9))
+    _click(ws_url, *info["ok"])
+    return f"clicked {n} symbol(s) in order"
+
+
 def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
     import base64
     import io
@@ -534,6 +609,10 @@ def _solve(cdp: str, key: str, on_frame=None) -> tuple[bool, str]:
         ws_url = page["webSocketDebuggerUrl"]
         if step and not _js(ws_url, CAPTCHA_JS) and history and history[-1] != "waited":
             return True, f"passed after {step} step(s)"
+        if (picked := _geetest_click(ws_url, key)):
+            history.append(picked)
+            time.sleep(3)
+            continue
         if (slid := _geetest_slide(ws_url)):
             history.append(slid)
             time.sleep(3)

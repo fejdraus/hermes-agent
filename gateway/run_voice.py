@@ -610,7 +610,11 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
                       if m.get("role") == "user"), 0)
         # Resolved through the tool_call bridge: a deferred text_to_speech is recorded under it.
         from gateway.media_repair import tool_name_by_call_id
-        if "text_to_speech" in tool_name_by_call_id(agent_messages[start:]).values():
+        from tools.tts_tool import REPLY_ALREADY_VOICED
+        refused = {m.get("tool_call_id") for m in agent_messages[start:]
+                   if m.get("role") == "tool" and REPLY_ALREADY_VOICED[:40] in str(m.get("content"))}
+        if any(name == "text_to_speech" and call_id not in refused
+               for call_id, name in tool_name_by_call_id(agent_messages[start:]).items()):
             return False
         # Dedup: base adapter auto-TTS already handles voice input (play_tts plays in VC when
         # connected) — unless streaming consumed the text (already_sent): then the runner must.

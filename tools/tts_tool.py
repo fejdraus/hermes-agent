@@ -743,10 +743,19 @@ _ELEVENLABS_VOICE_SENTENCE = "The provider is user-configured (ElevenLabs); pick
 _DIGIT_RE = re.compile(r"[0-9]")
 
 
+REPLY_ALREADY_VOICED = (
+    "No audio was made: the user sent a voice note, so the text of your reply is voiced and sent together with "
+    "its text automatically. Write what you were going to say as your plain reply, with the same [[emotion]] "
+    "marks and sounds, and do not call text_to_speech in this turn.")
+
+
 def _model_text_to_speech(args: dict[str, Any], **_kw: Any) -> str:
     """The model's call: its text must already be spoken words, so digits send it back to rewrite
     them (a TTS engine reads "3 ноября" or "5,6" without the grammar of the sentence)."""
     text = args.get("text", "") or ""
+    from gateway.session_context import REPLY_VOICED_BY_GATEWAY
+    if REPLY_VOICED_BY_GATEWAY.get() and args.get("find_voices") is None and not args.get("output_path"):
+        return tool_error(REPLY_ALREADY_VOICED, success=False)
     if args.get("find_voices") is None and _DIGIT_RE.search(text):
         return tool_error(
             "The text contains digits. Rewrite every number, date, decimal, ordinal and unit as words "

@@ -138,6 +138,8 @@ def arm_surface_turn(agent, notes=(), voice_turn=False, spoken_reply=False):
     agent._voice_reasoning_only_pending = (_surface_turn.get() or {}).get('surface') == 'voice-live'
     # A client voice conversation (Desktop / TUI / CLI) speaks every reply it marks as a voice turn.
     agent._spoken_reply_pending = bool(spoken_reply) or surface_voice_turn()
+    from gateway.session_context import REPLY_VOICED_BY_GATEWAY
+    REPLY_VOICED_BY_GATEWAY.set(bool(voice_turn and spoken_reply))
     agent._voice_aside_pending = ((_surface_turn.get() or {}).get('voice_aside') or {}).get('mode')
     agent._gateway_turn_context_notes = '\n\n'.join(
         note for note in (*notes, surface_turn_note(agent)) if note)

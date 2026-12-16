@@ -59,6 +59,7 @@ _SESSION_VARS = (
 # (steer, redirect) clears its user in place (``absorb_turn_input``); the worker's copied ACTOR vars
 # cannot change from outside, so ``get_session_env`` re-reads the actor through it.
 _SESSION_TURN_EVENT: ContextVar[Any] = ContextVar("HERMES_SESSION_TURN_EVENT", default=None)
+REPLY_VOICED_BY_GATEWAY: ContextVar[bool] = ContextVar("HERMES_REPLY_VOICED_BY_GATEWAY", default=False)
 _ACTOR_VAR_NAMES = frozenset({"HERMES_SESSION_ACTOR_ID", "HERMES_SESSION_ACTOR_NAME"})
 
 # Whether this channel can route an ASYNC completion back AFTER the turn ends (see

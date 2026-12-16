@@ -41,3 +41,45 @@ def test_spoken_reply_note_only_when_the_reply_will_be_voiced(auto_tts, message_
     text = _Runner(auto_tts)._note_spoken_reply(event, '"какая погода"', transcripts)
     assert text.startswith('"какая погода"')
     assert (_SPOKEN_REPLY_NOTE in text) is noted
+
+
+@pytest.mark.parametrize("voice_turn, spoken_reply, args, refused", [
+    (True, True, {"text": "[[calm]] Готово."}, True),
+    (True, False, {"text": "[[calm]] Готово."}, False),
+    (False, True, {"text": "[[calm]] Готово."}, False),
+    (True, True, {"text": "Готово.", "output_path": "/tmp/a.ogg"}, False),
+])
+def test_tool_makes_no_second_voice_when_the_gateway_voices_the_reply(voice_turn, spoken_reply, args, refused):
+    from contextvars import copy_context
+
+    from gateway.session_surface import arm_surface_turn
+
+    def turn():
+        arm_surface_turn(SimpleNamespace(valid_tool_names=set()), voice_turn=voice_turn, spoken_reply=spoken_reply)
+        return json.loads(tts_tool._model_text_to_speech(args))
+
+    with patch("tools.tts_tool.text_to_speech_tool", return_value='{"success": true}') as speak:
+        result = copy_context().run(turn)
+    assert result["success"] is not refused
+    assert speak.called is not refused
+    if refused:
+        assert result["error"] == tts_tool.REPLY_ALREADY_VOICED
+
+
+@pytest.mark.parametrize("result, voiced_by_runner", [
+    (json.dumps({"success": False, "error": tts_tool.REPLY_ALREADY_VOICED}), True),
+    ('{"success": true}', False),
+])
+def test_a_refused_call_does_not_silence_a_streamed_reply(result, voiced_by_runner):
+    from gateway.run_voice import GatewayVoiceMixin
+
+    runner = SimpleNamespace(_reply_will_be_spoken=lambda *_a: True)
+    messages = [
+        {"role": "user", "content": "?"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "1", "type": "function", "function": {"name": "text_to_speech", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "1", "content": result},
+    ]
+    event = SimpleNamespace(source=None, message_type=MessageType.VOICE)
+    assert GatewayVoiceMixin._should_send_voice_reply(
+        runner, event, "Готово.", messages, already_sent=True) is voiced_by_runner

@@ -41,10 +41,16 @@ def is_expressive(tts_config: dict[str, Any], provider: str) -> bool:
     return model.startswith(EXPRESSIVE_MODEL_PREFIX)
 
 
+def marks_emotions(tts_config: dict[str, Any], provider: str) -> bool:
+    """Whether the writing model chooses emotions; ``tts.minimax.emotion_marks: false`` leaves them to the voice."""
+    return (is_expressive(tts_config, provider)
+            and (tts_config.get("minimax") or {}).get("emotion_marks", True) is not False)
+
+
 def apply_emotion(tts_config: dict[str, Any], provider: str, emotion: Optional[str]) -> dict[str, Any]:
     """The model's emotion on a copy of the config; an unknown one keeps the configured emotion."""
     emotion = (emotion or "").strip().lower()
-    if emotion not in EMOTIONS or not is_expressive(tts_config, provider):
+    if emotion not in EMOTIONS or not marks_emotions(tts_config, provider):
         return tts_config
     section = dict(tts_config.get("minimax") or {})
     section["emotion"] = emotion
@@ -53,12 +59,15 @@ def apply_emotion(tts_config: dict[str, Any], provider: str, emotion: Optional[s
 
 _EMOTION_MARK_RE = re.compile(r"\[\[\s*(" + "|".join(EMOTIONS) + r")\s*\]\]\s*", re.IGNORECASE)
 
+EMOTION_RULE = (
+    "Mark the emotion of each part with [[emotion]] at its start, one of "
+    + ", ".join(EMOTIONS) + ", and mark it again where the mood changes; leave a part unmarked "
+    "and the voice picks its emotion. ")
+
 VOICE_TEXT_RULES = (
     "write it to be listened to: numbers, dates, times, decimals and units as words in the "
     "grammatical form the sentence needs; connected speech without lists, headings, emoji, links "
-    "or markdown. Mark the emotion of each part with [[emotion]] at its start, one of "
-    + ", ".join(EMOTIONS) + ", and mark it again where the mood changes; leave a part unmarked "
-    "and the voice picks its emotion. Where a person would make a sound, rarely and only where "
+    "or markdown. " + EMOTION_RULE + "Where a person would make a sound, rarely and only where "
     "the meaning calls for it, write it: " + ", ".join(f"({tag})" for tag in SOUND_TAGS)
     + ". Stress and the voice are added for you.")
 
@@ -82,9 +91,13 @@ def emotion_segments(text: str) -> list[tuple[Optional[str], str]]:
     return parts
 
 
+def strip_emotion_marks(text: str) -> str:
+    return _EMOTION_MARK_RE.sub("", text)
+
+
 def strip_voice_marks(text: str) -> str:
     """The reply as the user reads it: without ``[[emotion]]`` marks and sound tags."""
-    return _SOUND_TAG_RE.sub("", _EMOTION_MARK_RE.sub("", text))
+    return _SOUND_TAG_RE.sub("", strip_emotion_marks(text))
 
 
 def spoken_reply_note() -> Optional[str]:
@@ -92,7 +105,10 @@ def spoken_reply_note() -> Optional[str]:
     keeps the gateway's plain note."""
     from tools.tts_tool import _get_provider, _load_tts_config
     tts_config = _load_tts_config()
-    return SPOKEN_REPLY_NOTE if is_expressive(tts_config, _get_provider(tts_config)) else None
+    provider = _get_provider(tts_config)
+    if not is_expressive(tts_config, provider):
+        return None
+    return SPOKEN_REPLY_NOTE if marks_emotions(tts_config, provider) else SPOKEN_REPLY_NOTE.replace(EMOTION_RULE, "")
 
 
 def strip_sound_tags(text: str) -> str:

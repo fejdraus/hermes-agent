@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from tools import tts_ru_stress, tts_tool
+from tools.tts_minimax_expression import spoken_reply_note
 from speech.synthesis.providers import _generate_minimax_tts
 
 
@@ -146,3 +147,15 @@ def test_a_homograph_is_judged_by_the_words_around_it_not_the_whole_reply():
         spoken = tts_ru_stress.stress_homographs(far + "На двери висит новый замок.")
     assert spoken.endswith("висит новый замо́к.")
     assert "утром" not in seen[0] and "висит новый" in seen[0] and "<w>замок</w>" in seen[0]
+
+
+def test_with_emotion_marks_off_the_voice_picks_the_emotion_and_speaks_in_one_piece(tmp_path):
+    config = _config("speech-2.8-hd", emotion=None)
+    config["minimax"]["emotion_marks"] = False
+    assert _speak(tmp_path, config, "[[calm]] Привет. [[happy]] Готово.", language="ru", emotion="sad") == [
+        (None, "Russian_ReliableMan", "Привет. Готово.")]
+    with patch("tools.tts_tool._load_tts_config", return_value=config):
+        note = spoken_reply_note()
+        params = tts_tool._tts_schema_overrides()["parameters"]["properties"]
+    assert "emotion" not in note and "(sighs)" in note
+    assert "emotion" not in params and "[[" not in params["text"]["description"]

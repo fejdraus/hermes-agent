@@ -551,7 +551,9 @@ def text_to_speech_tool(
     tts_config, error = _apply_voice_override(tts_config, provider, voice_id)
     if error:
         return error
-    segments = emotion_segments(text) if is_expressive(tts_config, provider) else [(None, text)]
+    if is_expressive(tts_config, provider) and not marks_emotions(tts_config, provider):
+        text = strip_emotion_marks(text)
+    segments = emotion_segments(text) if marks_emotions(tts_config, provider) else [(None, text)]
     segments = [(mark, _clean_spoken(part)) for mark, part in segments]
     segments = [(mark, part) for mark, part in segments if part]
     if not segments:
@@ -705,7 +707,8 @@ def check_tts_requirements() -> bool:
 # --- Registry ---
 from tools.registry import registry, tool_error
 from tools.tts_minimax_expression import (
-    EMOTION_SCHEMA, TEXT_GUIDANCE, apply_emotion, apply_stress, emotion_segments, is_expressive)
+    EMOTION_RULE, EMOTION_SCHEMA, TEXT_GUIDANCE, apply_emotion, apply_stress, emotion_segments, is_expressive,
+    marks_emotions, strip_emotion_marks)
 
 def _output_path_description(home: str) -> str:
     return f"Optional custom file path to save the audio. Defaults to {home}/audio_cache/<timestamp>.mp3"
@@ -715,9 +718,12 @@ def _tts_schema_overrides() -> dict:
     """The ElevenLabs voice-selection surface, only while ElevenLabs is the configured provider."""
     params = copy.deepcopy(TTS_SCHEMA["parameters"])
     tts_config = _load_tts_config()
-    if is_expressive(tts_config, _get_provider(tts_config)):
+    provider = _get_provider(tts_config)
+    if marks_emotions(tts_config, provider):
         params["properties"]["emotion"] = copy.deepcopy(EMOTION_SCHEMA)
         params["properties"]["text"]["description"] += TEXT_GUIDANCE
+    elif is_expressive(tts_config, provider):
+        params["properties"]["text"]["description"] += TEXT_GUIDANCE.replace(EMOTION_RULE, "")
     languages = minimax_voice_languages(tts_config)
     if languages:
         params["properties"]["language"] = {

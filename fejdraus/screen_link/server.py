@@ -7,8 +7,8 @@ GET /s/ws       the page itself over the Chrome DevTools protocol: JPEG screenca
                 pointer, wheel and key events in. No address bar, tabs, browser UI, desktop or file chooser
                 exist on this path, so the person can act only inside the page.
 POST /s/done    ends the session and hands the browser back to the bot.
-The tool took the Bot Desktop lease for the viewer; this server releases it on done, on session end, or when an
-unopened token expires.
+The tool took the Bot Desktop lease for the viewer; this server releases it on done, on session end, when nobody
+has watched the page for UNWATCHED_S, or when an unopened token expires.
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from bots.desktop import lease
 ROOT = Path(__file__).resolve().parent
 STORE = ROOT / "tokens.json"
 SESSION_S = 1800
+UNWATCHED_S = 120
 COOKIE = "sl"
 ORIGIN = "https://junior-server.taildeb23e.ts.net:8443"
 KEYS = {"Backspace": 8, "Tab": 9, "Enter": 13, "Escape": 27, "Delete": 46,
@@ -99,7 +100,8 @@ async def open_link(request: web.Request) -> web.Response:
         return _page("Ссылка недействительна", "<h2>Ссылка недействительна</h2><p>Она уже открыта, устарела или неверна. "
                      "Попросите бота прислать новую.</p>", 410)
     sid = secrets.token_urlsafe(32)
-    sessions[sid] = {**record, "exp": time.time() + SESSION_S, "sockets": set()}
+    sessions[sid] = {**record, "exp": time.time() + SESSION_S, "sockets": set(),
+                     "unwatched": time.time()}
     resp = web.HTTPSeeOther("/s/view")
     resp.set_cookie(COOKIE, sid, max_age=SESSION_S, path="/s/", secure=True, httponly=True, samesite="Lax")
     raise resp
@@ -140,7 +142,7 @@ async def page_ws(request: web.Request) -> web.WebSocketResponse:
     sid, s = _session(request)
     if not s or request.headers.get("Origin", "") != ORIGIN:
         raise web.HTTPForbidden()
-    ws = web.WebSocketResponse(max_msg_size=1 << 20)
+    ws = web.WebSocketResponse(max_msg_size=1 << 20, heartbeat=20)
     await ws.prepare(request)
     try:
         page_ws = await _active_page(s["cdp"])
@@ -195,6 +197,7 @@ async def page_ws(request: web.Request) -> web.WebSocketResponse:
         finally:
             pump.cancel()
             s["sockets"].discard(ws)
+            s["unwatched"] = time.time()
     return ws
 
 
@@ -220,7 +223,8 @@ async def reaper(_app: web.Application) -> None:
     while True:
         await asyncio.sleep(15)
         now = time.time()
-        for sid in [k for k, v in sessions.items() if v["exp"] < now]:
+        for sid in [k for k, v in sessions.items()
+                    if v["exp"] < now or not v["sockets"] and now - v["unwatched"] > UNWATCHED_S]:
             _end(sid)
         for record in _expired_tokens():
             lease.release(record["viewer"], profile_key=record["home"])

@@ -74,6 +74,8 @@ def _ask(args: dict, task_id: str | None) -> str:
     cdp = _cdp_url(task_id)
     if not cdp.startswith("ws://127.0.0.1:"):
         return "No open local browser page to show. Open the page that needs the person in your browser first, then call this again."
+    if (rejected := _rejection(cdp)):
+        return rejected
     reason = str(args.get("reason") or "").strip()[:200] or "нужна ваша помощь на странице"
     bot_token, chat = _owner_bot()
     token, viewer = secrets.token_urlsafe(32), "screen-link:" + secrets.token_urlsafe(16)
@@ -102,6 +104,31 @@ def _ask(args: dict, task_id: str | None) -> str:
 
 _tries: dict[tuple[str, str], list[float]] = {}
 TRY_WINDOW_S = 1800
+REJECT_WATCH_S = 6.0
+_rejected: dict[tuple[str, str], float] = {}
+
+
+def _rejection(cdp: str) -> str:
+    """What to tell the model when Cloudflare turned this browser down, or ``""`` when it did not."""
+    from urllib.parse import urlparse
+    from hermes_constants import hermes_home_key
+    try:
+        if not _turnstile_rejected(cdp, REJECT_WATCH_S):
+            return ""
+        host = urlparse(_page(cdp).get("url", "")).hostname or "?"
+    except Exception:
+        logger.debug("screen_link: rejection check skipped", exc_info=True)
+        return ""
+    _rejected[(hermes_home_key(), host)] = time.time()
+    logger.info("screen_link: Cloudflare rejected the browser on %s, no link sent", host)
+    return (
+        f"Cloudflare rejected your browser on {host}. NO link was sent: a person clicking in this same browser is "
+        "rejected too. Do not reload, retry, call captcha_solve or ask for a link again, and do not try to get "
+        "around the check. Finish now by telling your owner, in their language, that the site does not let your "
+        "browser in, and hand over everything needed to do it themselves from their phone: the page address and, "
+        "for an order, the exact items, options, quantity, prices, the branch or delivery address. Mark what you "
+        "did not verify. Say plainly that nothing has been ordered or submitted. You may still read pages of this "
+        "site that open without the check.")
 
 
 def _captcha_settings() -> tuple[bool, int]:
@@ -172,6 +199,9 @@ def _guard(tool_name: str = "", task_id: str = "", **_kw):
             return None
         from urllib.parse import urlparse
         host = urlparse(page.get("url", "")).hostname or "?"
+        from hermes_constants import hermes_home_key
+        if time.time() - _rejected.get((hermes_home_key(), host), 0) < TRY_WINDOW_S:
+            return None
         return {"action": "block", "message": (
             f"A CAPTCHA is on {host}, so browser actions there are paused. Do not try to solve it yourself: call "
             "captcha_solve. If it is not solved or solving is off, call screen_ask_owner.")}
@@ -414,6 +444,29 @@ class _Frame:
 
     def close(self) -> None:
         self._ws.close()
+
+
+def _turnstile_rejected(cdp: str, wait_s: float = 0.0) -> bool:
+    """Whether the Cloudflare widget on the page shows its "verification failed" state. Its texts are localized
+    and its ids random, so the state is told by layout: the failure text is the first paragraph of the widget,
+    the expired and timed-out ones follow it. The widget retries by itself, hence ``wait_s``."""
+    from urllib.parse import urlparse
+    port = urlparse(cdp).port
+    deadline = time.time() + wait_s
+    while True:
+        widgets = [t for t in _http_json(f"http://127.0.0.1:{port}/json/list")
+                   if t.get("type") == "iframe" and "challenges.cloudflare.com" in t.get("url", "")]
+        for widget in widgets:
+            snap = _cdp_call(widget["webSocketDebuggerUrl"], "DOMSnapshot.captureSnapshot", {"computedStyles": []})
+            strings = snap.get("strings") or []
+            for doc in snap.get("documents") or []:
+                shown = set(doc["layout"]["nodeIndex"])
+                first = next((i for i, name in enumerate(doc["nodes"]["nodeName"]) if strings[name] == "P"), None)
+                if first in shown:
+                    return True
+        if not widgets or time.time() >= deadline:
+            return False
+        time.sleep(0.5)
 
 
 def _js(ws_url: str, expr: str):
@@ -686,6 +739,8 @@ def _captcha_solve(args: dict, kw: dict) -> str:
     cdp = _cdp_url(kw.get("task_id"))
     if not cdp.startswith("ws://127.0.0.1:"):
         return "No open local browser page. Open the page with the CAPTCHA first."
+    if (rejected := _rejection(cdp)):
+        return rejected
     page = _page(cdp)
     host = urlparse(page.get("url", "")).hostname or "?"
     now = time.time()

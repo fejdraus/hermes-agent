@@ -101,7 +101,7 @@ async def open_link(request: web.Request) -> web.Response:
     sid = secrets.token_urlsafe(32)
     sessions[sid] = {**record, "exp": time.time() + SESSION_S, "sockets": set()}
     resp = web.HTTPSeeOther("/s/view")
-    resp.set_cookie(COOKIE, sid, max_age=SESSION_S, path="/s/", secure=True, httponly=True, samesite="Strict")
+    resp.set_cookie(COOKIE, sid, max_age=SESSION_S, path="/s/", secure=True, httponly=True, samesite="Lax")
     raise resp
 
 

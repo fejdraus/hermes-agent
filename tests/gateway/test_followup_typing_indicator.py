@@ -74,5 +74,5 @@ def test_drain_path_raises_and_clears_the_indicator():
     from gateway.run_turn import GatewayTurnMixin
 
     src = inspect.getsource(GatewayTurnMixin._run_agent_queued_followup)
-    assert src.count("_stop_followup_typing(") == 3, "an exit path leaves the indicator running"
+    assert "finally:\n            _stop_followup_typing(" in src, "an exit path leaves the indicator running"
     assert src.index("_start_followup_typing(") < src.index("_stop_followup_typing(")

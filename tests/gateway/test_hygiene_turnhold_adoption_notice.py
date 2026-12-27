@@ -44,7 +44,7 @@ def test_notice_is_sent_only_on_the_committed_branch():
 
 
 def test_in_progress_reply_promises_nothing_it_cannot_deliver():
-    from agent.manual_compression_feedback import describe_compression_lock_skip
+    from agent.compaction.manual_compression_feedback import describe_compression_lock_skip
 
     reply = describe_compression_lock_skip("pid=1:tid=2")
     assert "pid=1:tid=2" in reply

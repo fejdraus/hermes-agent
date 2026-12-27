@@ -26,7 +26,7 @@ class _Adapter:
     def _unwrap_ephemeral(self, response):
         return response, 0
 
-    async def _extract_response_content(self, text, event, session_key, *, is_ephemeral_response):
+    async def _extract_response_content(self, text, event, session_key, *, is_ephemeral_response, cleanup=None):
         return _ExtractedResponse(text, [], [], [], False, text)
 
     async def _synthesize_auto_tts(self, text, source=None):

@@ -7,6 +7,8 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +138,8 @@ def rehome_inbound_media(event: MessageEvent) -> None:
             failed.append(i)
             continue
         rewritten[i] = str(dest)
+        if raw in event.media_origin:
+            event.media_origin[str(dest)] = event.media_origin.pop(raw)
         _render_attachment(event, raw, str(dest))
     event.media_urls = rewritten
     # Keep the parallel arrays aligned when a source cannot be used.
@@ -174,3 +178,144 @@ def durable_user_text(event: Any, message_text: Any) -> Any:
     if not refs:
         return authored or text
     return f"{authored}\n{refs}" if authored else refs
+
+
+def unprepared_user_text(event: Any) -> str:
+    """The durable user text of an event whose turn ended before its text was prepared: what the sender
+    typed (references as chips, as a finished turn stores them) plus a ref per attachment the text does
+    not name, so a message that is only a photo is not stored as nothing."""
+    from agent.context_references import format_reference_value, parse_context_references, render_reference_chips
+    from gateway.run import _event_media_is_image
+    text = durable_user_text(event, event.text) if isinstance(event.text, str) else ""
+    text = render_reference_chips(text, parse_context_references(text))
+    refs = [f"@{'image' if _event_media_is_image(event, i) else 'file'}:{format_reference_value(path)}"
+            for i, path in enumerate(event.media_urls or []) if path and path not in text]
+    return "\n".join(part for part in (text, *refs) if part)
+
+
+async def clarify_reply(runner: Any, event: MessageEvent, source: Any, pending: Any) -> tuple[str, str, bool]:
+    """``(typed, answer, has_file)`` for a reply to the question *pending*. *typed*, the sender's own words,
+    decides whether it is a pick or a command and is what the answered card shows. *answer* is for the
+    waiting tool: on a free-text answer, everything the message says plus a path note per file the sender
+    sent. A file on the message they replied to is context, never their answer."""
+    if not event.media_urls:
+        text = await runner._prepare_clarify_reply_text(event)
+        return text, text, False
+    from approval.clarify_gateway import is_selection
+    from gateway.run import _event_media_is_stt_input
+    async with runner._async_profile_scope_for_source(source):  # the asking agent's sandbox, cache and STT
+        rehome_inbound_media(event)
+        own = [i for i, path in enumerate(event.media_urls) if event.media_origin.get(path) != "quoted"]
+        speech = [i for i in own if _event_media_is_stt_input(event, i)]
+        # A typed reply to a voice note is only its typed text (``_prepare_clarify_reply_text``).
+        text = getattr(event, "_telegram_replied_voice_typed_text", None) or event.text or ""
+        typed = (text if event.typed_text is None else event.typed_text).strip()
+        if not own:
+            typed = typed or text.strip()
+        elif typed == runner._EMPTY_TEXT_PLACEHOLDER:
+            typed = ""
+        if speech:
+            said, transcripts = await runner._transcribe_pending_audio_event_once(event)
+            heard = "\n\n".join(t.strip() for t in transcripts if t.strip())
+            if speech == own:  # voice alone answers with what was said; unheard, the question stays open
+                return heard, heard, False
+            text, typed = said or "", typed or heard
+        takes_text = not pending.choices or pending.awaiting_text
+        if not takes_text or is_selection(pending, typed, with_file=bool(own)):
+            return typed, typed, bool(own)
+        notes = "\n\n".join(_attachment_note(runner, event, i) for i in own if i not in speech)
+        return typed, (runner._prepend_media_prefix(notes, text) if notes else text).strip(), bool(own)
+
+
+def _attachment_note(runner: Any, event: MessageEvent, i: int) -> str:
+    """The path note a normal turn gives attachment *i*. An image gets a path too, not a description:
+    the agent is waiting."""
+    one = replace(event, **{name: getattr(event, name)[i:i + 1] for name in (
+        "media_urls", "media_types", "media_text_inlined", "media_filenames")})
+    path, names = one.media_urls[0], runner._inbound_original_names(one)
+    images, _stt, audio_files, videos = runner._classify_inbound_media(one, True)
+    note = runner._prepend_inbound_media_file_notes("", audio_files, videos, names)
+    note = runner._prepend_inbound_document_notes(one, note)
+    if images:
+        _display, visible = runner._inbound_attachment_display_name(path, names.get(path, ""))
+        where = (f"It is saved at: {visible}. Look at it with vision_analyze (image_url: {visible}) when the "
+                 "answer depends on it.") if visible else "File unavailable in this sandbox."
+        note = f"[The user sent an image. {where}]"
+    if event.media_origin.get(path) == "forwarded":
+        note = note.replace("[The user sent ", "[The user forwarded ", 1)
+    return note.strip()
+
+
+_SCANNED_PDF_PROBE_PAGES = 2
+# Per page, because the signal is text DENSITY, not volume: a scan yields only page
+# furniture (a header, a number), a real page yields prose. Measured on a batch of lab
+# PDFs the two sit orders of magnitude apart — 14 chars/page for the scan against 719
+# for the sparsest real document — so the threshold sits in the empty space between them.
+_SCANNED_PDF_MIN_CHARS_PER_PAGE = 80
+
+
+def _pdf_extractable_chars(path: str) -> int | None:
+    """Characters of text in the first pages of a PDF; None when it cannot be determined.
+
+    Only the opening pages are probed: the question is whether a text layer exists at all,
+    and a full extraction of a large scan would stall the inbound path.
+    """
+    if shutil.which("pdftotext") is None:
+        return None
+    try:
+        done = subprocess.run(
+            ["pdftotext", "-l", str(_SCANNED_PDF_PROBE_PAGES), path, "-"],
+            capture_output=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return len(done.stdout.decode("utf-8", "ignore").strip())
+
+
+def _document_is_scanned_pdf(agent_path: str, mtype: str) -> bool:
+    """True when the file is a PDF whose pages carry no extractable text.
+
+    Such a file is an image wearing a document's extension: text extraction returns nothing,
+    and an agent that reads that emptiness as "the document is blank" silently drops whatever
+    the user sent. Saying so in the note is what turns a dead end into an OCR step.
+    """
+    if "pdf" not in mtype.lower() and not agent_path.lower().endswith(".pdf"):
+        return False
+    chars = _pdf_extractable_chars(agent_path)
+    if chars is None:
+        return False
+    return chars / _SCANNED_PDF_PROBE_PAGES < _SCANNED_PDF_MIN_CHARS_PER_PAGE
+
+
+def _build_document_context_note(
+    display_name: str, agent_path: str | None, mtype: str, *, content_inlined: bool = True) -> str:
+    """Context note prepended to a user turn when they attach a document.
+    ``content_inlined=False`` = cached without content, so tell the agent to read it. Binary docs must
+    say *extract* the text; "ask the user" made it punt."""
+    if agent_path is None:
+        inline = " Its content has been included below." if content_inlined else ""
+        return f"[The user sent a document: '{display_name}'. File unavailable in this sandbox.{inline}]"
+    if mtype.startswith("text/") and content_inlined:
+        return (
+            f"[The user sent a text document: '{display_name}'. Its content has been included below. "
+            f"The file is also saved at: {agent_path}]")
+    if mtype.startswith("text/"):
+        return (
+            f"[The user sent a text document: '{display_name}'. It is saved at: {agent_path}. "
+            f"Its content is not inlined here. Read the cached file yourself before answering "
+            f"when the user's request involves its contents.]")
+    if _document_is_scanned_pdf(agent_path, mtype):
+        return (
+            f"[The user sent a SCANNED document: '{display_name}'. It is saved at: {agent_path}. "
+            f"It has NO text layer — text extraction returns nothing, which does not mean the "
+            f"document is empty. Read it by rendering its pages to images and running "
+            f"vision_analyze on each (the pdf skill's OCR support has the commands). Never report "
+            f"it as blank or skip it without having looked at the rendered pages.]")
+    return (
+        f"[The user sent a document: '{display_name}'. It is saved at: {agent_path}. "
+        f"Its text is not inlined here (it's a binary format such as PDF or DOCX). "
+        f"To read it, extract the document's text yourself — for example with the "
+        f"terminal tool or the pdf skill's OCR support — before answering, instead "
+        f"of asking the user to paste the contents.]")

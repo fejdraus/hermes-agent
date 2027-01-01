@@ -37,14 +37,14 @@ def test_notice_is_sent_only_on_the_committed_branch():
     assert source.count('t("gateway.compress.turnhold_adopted")') == 1
     callback = source[source.index("def _hyg_adopt_or_space_retry"):]
     callback = callback[:callback.index("attempt.future.add_done_callback")]
-    branch = callback[callback.index("                if _committed:"):]
+    branch = callback[callback.index("                if _attempt_committed("):]
     committed, _, not_committed = branch.partition("                else:")
     assert "turnhold_adopted" in committed
     assert "turnhold_adopted" not in not_committed
 
 
 def test_in_progress_reply_promises_nothing_it_cannot_deliver():
-    from agent.compaction.manual_compression_feedback import describe_compression_lock_skip
+    from agent.compaction.ui.display import describe_compression_lock_skip
 
     reply = describe_compression_lock_skip("pid=1:tid=2")
     assert "pid=1:tid=2" in reply

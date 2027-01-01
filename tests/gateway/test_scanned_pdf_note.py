@@ -12,7 +12,7 @@ import subprocess
 
 import pytest
 
-from gateway.run import _build_document_context_note, _document_is_scanned_pdf
+from gateway.run_inbound_media import _build_document_context_note, _document_is_scanned_pdf
 
 pytestmark = pytest.mark.skipif(shutil.which("pdftotext") is None, reason="pdftotext not installed")
 
